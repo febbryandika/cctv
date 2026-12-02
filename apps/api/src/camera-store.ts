@@ -44,6 +44,16 @@ function urlsOf(slug: string, source: CameraSource): { main: string; sub: string
     : { main: source.main, sub: source.sub }
 }
 
+/** The plaintext config a source stands for - what MediaMTX is told. */
+export function cameraConfigOf(
+  slug: string,
+  name: string,
+  source: CameraSource,
+  deleteAfter: string | null,
+): CameraConfig {
+  return { slug, name, ...urlsOf(slug, source), deleteAfter }
+}
+
 /** The two columns to write for a source. */
 export async function toStored(
   slug: string,
@@ -79,6 +89,38 @@ export async function loadEnabledCameras(): Promise<CameraConfig[]> {
       deleteAfter: row.recordDeleteAfter,
     })),
   )
+}
+
+/** One camera, decrypted, or null when there is no such slug. */
+export async function loadCamera(
+  slug: string,
+): Promise<{ config: CameraConfig; enabled: boolean; kind: 'rtsp' | 'publisher' } | null> {
+  const [row] = await db
+    .select({
+      slug: cameras.slug,
+      name: cameras.name,
+      enabled: cameras.enabled,
+      rtspMain: cameras.rtspMain,
+      rtspSub: cameras.rtspSub,
+      recordDeleteAfter: cameras.recordDeleteAfter,
+    })
+    .from(cameras)
+    .where(eq(cameras.slug, slug))
+    .limit(1)
+  if (!row) return null
+
+  const main = await decryptSecret(row.rtspMain, aad(row.slug, 'main'))
+  return {
+    config: {
+      slug: row.slug,
+      name: row.name,
+      main,
+      sub: await decryptSecret(row.rtspSub, aad(row.slug, 'sub')),
+      deleteAfter: row.recordDeleteAfter,
+    },
+    enabled: row.enabled,
+    kind: main === PUBLISHER ? 'publisher' : 'rtsp',
+  }
 }
 
 /** Every camera, enabled or not, for the Settings screen - masked. */

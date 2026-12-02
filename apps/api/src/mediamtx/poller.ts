@@ -42,6 +42,20 @@ let known: Map<string, Kind> | null = null
 // synchronously before the first await, which is what makes it work.
 let polling = false
 
+// Set by invalidateCameras(), consumed at the start of the next tick. A flag
+// rather than clearing `known` directly: a tick already in flight holds on to
+// `known` across awaits, and nulling it under that tick would crash it.
+let stale = false
+
+/**
+ * Re-read the camera list on the next tick. Called after every camera write
+ * from the web, so a camera added, disabled or deleted is polled - or not - from
+ * the next tick on rather than from the next restart.
+ */
+export function invalidateCameras(): void {
+  stale = true
+}
+
 // A boolean rather than the timer handle: nothing ever stops the poller - the
 // process is the lifecycle (docs/ARCHITECTURE.md#why-a-separate-api-server) -
 // so the handle would be dead weight.
@@ -164,6 +178,11 @@ export async function pollOnce(): Promise<void> {
   polling = true
 
   try {
+    if (stale) {
+      stale = false
+      known = null
+    }
+
     if (!known) {
       try {
         known = await initialise()

@@ -1,5 +1,6 @@
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
+import { csrf } from 'hono/csrf'
 import { auth, WEB_ORIGINS } from './auth'
 import { camerasRoute } from './routes/cameras'
 import { healthRoute } from './routes/health'
@@ -23,8 +24,15 @@ import { recordingsRoute } from './routes/recordings'
 // among them, so without this the player reads null for the very header the
 // proxy exists to rewrite and the handshake dies with nothing obviously wrong
 // on either side.
+//
+// csrf() refuses a state-changing request whose content type a plain HTML form
+// could send (form-encoded, multipart, text/plain - or none) unless its Origin
+// is one of the web app's. JSON writes are already preflighted by CORS; this
+// covers the shapes CORS does not, now that /cameras can change what the
+// recorder pulls.
 const app = new Hono()
   .use('*', cors({ origin: WEB_ORIGINS, credentials: true, exposeHeaders: ['Location', 'ETag'] }))
+  .use('*', csrf({ origin: WEB_ORIGINS }))
   .get('/', (c) => c.json({ ok: true }))
   .all('/api/auth/*', (c) => auth.handler(c.req.raw))
   .route('/cameras', camerasRoute)

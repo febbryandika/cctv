@@ -14,6 +14,7 @@ const { select, update, rows, updates } = vi.hoisted(() => {
     Object.assign(Promise.resolve(rows.value), {
       where: () => thenable(),
       orderBy: () => thenable(),
+      limit: () => thenable(),
     })
   const select = vi.fn(() => ({ from: () => thenable() }))
   const update = vi.fn(() => ({
@@ -28,8 +29,14 @@ const { select, update, rows, updates } = vi.hoisted(() => {
 })
 vi.mock('./db', () => ({ db: { select, update } }))
 
-const { encryptLegacyRows, listCameraSettings, loadEnabledCameras, toStored } =
-  await import('./camera-store')
+const {
+  cameraConfigOf,
+  encryptLegacyRows,
+  listCameraSettings,
+  loadCamera,
+  loadEnabledCameras,
+  toStored,
+} = await import('./camera-store')
 
 const REAL = 'rtsp://admin:s3cret@10.0.0.5:554/V_ENC_000'
 
@@ -136,5 +143,43 @@ describe('encryptLegacyRows', () => {
     expect(updates).toHaveLength(1)
     expect(isEncrypted(updates[0]!.set.rtspMain as string)).toBe(true)
     expect(isEncrypted(updates[0]!.set.rtspSub as string)).toBe(true)
+  })
+})
+
+describe('cameraConfigOf', () => {
+  it('gives a publisher the relay sub-stream', () => {
+    expect(cameraConfigOf('yard', 'Yard', { kind: 'publisher' }, null)).toEqual({
+      slug: 'yard',
+      name: 'Yard',
+      main: 'publisher',
+      sub: 'rtsp://localhost:8554/yard',
+      deleteAfter: null,
+    })
+  })
+})
+
+describe('loadCamera', () => {
+  it('returns the decrypted camera with its kind and enabled flag', async () => {
+    rows.value = [
+      {
+        slug: 'gudang',
+        name: 'Gudang',
+        enabled: false,
+        ...(await toStored('gudang', { kind: 'rtsp', main: REAL, sub: REAL })),
+        recordDeleteAfter: null,
+      },
+    ]
+
+    expect(await loadCamera('gudang')).toEqual({
+      config: { slug: 'gudang', name: 'Gudang', main: REAL, sub: REAL, deleteAfter: null },
+      enabled: false,
+      kind: 'rtsp',
+    })
+  })
+
+  it('returns null for an unknown slug', async () => {
+    rows.value = []
+
+    expect(await loadCamera('nope')).toBeNull()
   })
 })
