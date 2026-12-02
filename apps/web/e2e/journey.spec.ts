@@ -77,6 +77,12 @@ test('sign in, watch live, open recordings, play a recorded moment', async ({ pa
   await page.getByRole('link', { name: 'Recordings' }).click()
   await expect(page.getByRole('heading', { name: 'Recordings' })).toBeVisible()
 
+  // The picker opens on whichever camera sorts first by name, which is not
+  // `yard` once any other camera exists - and only `yard` has a fake feed.
+  // Pick it as an operator would. With one camera there is no picker at all.
+  const yardTab = page.getByRole('tab', { name: 'Yard' })
+  if (await yardTab.isVisible()) await yardTab.click()
+
   const span = page.getByTestId('timeline-span').first()
   await expect(
     span,
