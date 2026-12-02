@@ -3,6 +3,12 @@
 //   bunx auth@1.7.1 generate --config src/auth.ts --adapter drizzle \
 //     --dialect postgresql --output src/db/auth-schema.ts -y
 //
+// 1.7.0-1.7.2 added a required account.issuer column and a unique index on
+// (issuer, account_id); 1.7.3 removed both and recognises an account by
+// (provider_id, account_id) again, as 1.6 did. They were dropped here by hand
+// to match, per https://www.better-auth.com/docs/guides/1-7-upgrade-guide -
+// a left-over NOT NULL issuer makes every new account insert fail.
+//
 // The edit: every column here is `timestamp(..., { withTimezone: true })`;
 // the generator emits a bare `timestamp`. Drizzle forces UTC on both read and
 // write, so values Better Auth sets explicitly (session.expiresAt) round-trip
@@ -17,7 +23,7 @@
 // configuring src/auth.ts and regenerating.
 
 import { relations } from 'drizzle-orm'
-import { pgTable, text, timestamp, boolean, index, uniqueIndex } from 'drizzle-orm/pg-core'
+import { pgTable, text, timestamp, boolean, index } from 'drizzle-orm/pg-core'
 
 export const user = pgTable('user', {
   id: text('id').primaryKey(),
@@ -55,7 +61,6 @@ export const account = pgTable(
   'account',
   {
     id: text('id').primaryKey(),
-    issuer: text('issuer').notNull(),
     accountId: text('account_id').notNull(),
     providerId: text('provider_id').notNull(),
     userId: text('user_id')
@@ -73,10 +78,7 @@ export const account = pgTable(
       .$onUpdate(() => /* @__PURE__ */ new Date())
       .notNull(),
   },
-  (table) => [
-    uniqueIndex('account_issuer_accountId_uidx').on(table.issuer, table.accountId),
-    index('account_userId_idx').on(table.userId),
-  ],
+  (table) => [index('account_userId_idx').on(table.userId)],
 )
 
 export const verification = pgTable(

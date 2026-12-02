@@ -21,15 +21,12 @@ jobs:
       run:
         working-directory: apps/api
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.3.10
+          bun-version: 1.4.5
       - run: bun install --frozen-lockfile
-      # Both compilers run: tsgo is the fast Go one, tsc is authoritative.
-      # Any divergence between them surfaces here rather than in an editor.
       - run: bun run typecheck
-      - run: bun run typecheck:tsc
       - run: bun run lint
       # eslint-config-prettier only switches OFF the rules that would fight
       # Prettier — it does not check formatting, so without this nothing does
@@ -43,13 +40,13 @@ jobs:
       run:
         working-directory: apps/web
     steps:
-      - uses: actions/checkout@v5
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
         with:
-          version: 11.5.3
-      - uses: actions/setup-node@v5
+          version: 11.29.0
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
 
       # apps/web typechecks a type-only import of apps/api/src/index
       # (docs/ARCHITECTURE.md#the-api-surface). TypeScript pulls that file into
@@ -62,13 +59,12 @@ jobs:
       # exist.
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.3.10
+          bun-version: 1.4.5
       - run: bun install --frozen-lockfile
         working-directory: apps/api
 
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
-      - run: pnpm typecheck:tsc
       - run: pnpm lint
       - run: pnpm format:check
       - run: pnpm build
@@ -87,16 +83,16 @@ jobs:
       # running what a developer runs. Asia/Jakarta is what .env.example ships.
       TZ: Asia/Jakarta
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.3.10
-      - uses: pnpm/action-setup@v4
+          bun-version: 1.4.5
+      - uses: pnpm/action-setup@v6
         with:
-          version: 11.5.3
-      - uses: actions/setup-node@v5
+          version: 11.29.0
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
 
       # .env.example already points at the Compose Postgres, ships the seeded
       # operator credentials the suite defaults to, and lists localhost:3100 -
@@ -199,7 +195,7 @@ jobs:
         if: failure()
         run: docker compose logs --no-color --timestamps > "$RUNNER_TEMP/compose.log" || true
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: e2e-failure

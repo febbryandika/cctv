@@ -5,7 +5,6 @@
 //
 // Idempotent: re-running against a seeded database changes nothing.
 
-import { createLocalAccountIssuer } from '@better-auth/core/db'
 import { auth } from '../auth'
 import { cameraConfigs, maskRtsp } from '../camera'
 import { db, sql } from './index'
@@ -36,9 +35,7 @@ if (missing.length > 0) {
 // the camera is (docs/ARCHITECTURE.md#the-media-pipeline).
 
 // Sign-up is disabled, so auth.api.signUpEmail would refuse. This is the exact
-// path Better Auth's own sign-up route takes once it is past that check —
-// including the synthetic `issuer`, which is NOT NULL and which linkAccount
-// does not fill in for you.
+// path Better Auth's own sign-up route takes once it is past that check.
 //
 // The credential account is checked separately from the user: the password
 // lives on the account row, so a run that created the user and then failed
@@ -50,7 +47,6 @@ const linkCredential = async (userId: string) =>
   ctx.internalAdapter.linkAccount({
     userId,
     providerId: 'credential',
-    issuer: createLocalAccountIssuer('credential'),
     accountId: userId,
     password: await ctx.password.hash(password),
   })
