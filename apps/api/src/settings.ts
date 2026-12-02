@@ -5,10 +5,9 @@
 // process.env, not Bun.env: routes/cameras.ts reads these, and apps/web
 // typechecks that file through the type-only AppType import with no @types/bun.
 
-type Env = Record<string, string | undefined>
+import { DURATION } from './camera'
 
-/** MediaMTX durations - an integer and a unit. Notably no `d`. */
-const DURATION = /^\d+[smh]$/
+type Env = Record<string, string | undefined>
 
 /**
  * Whether the main path of every camera is recorded.

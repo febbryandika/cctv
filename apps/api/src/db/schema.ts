@@ -27,9 +27,15 @@ export const cameras = pgTable('cameras', {
   id: text('id').primaryKey().$defaultFn(createId),
   slug: text('slug').notNull().unique(), // MediaMTX path name
   name: text('name').notNull(),
-  rtspMain: text('rtsp_main').notNull(), // channel0 — recorded
-  rtspSub: text('rtsp_sub'), // channel1 — live view
+  // Both hold `v1:` AES-GCM ciphertext (src/secrets.ts), never a URL: a stream
+  // URL is a credential and this database may be hosted. Never select either
+  // into a response.
+  rtspMain: text('rtsp_main').notNull(), // recorded
+  rtspSub: text('rtsp_sub').notNull(), // live view only
   enabled: boolean('enabled').notNull().default(true),
+  // Per-camera retention, or null for RECORD_DELETE_AFTER. Lets a real camera
+  // keep its week while test feeds on the same disk keep hours.
+  recordDeleteAfter: text('record_delete_after'),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 })
 

@@ -15,6 +15,13 @@
       "when": 1796196354815,
       "tag": "0001_handy_tana_nile",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796196680739,
+      "tag": "0002_worried_omega_flight",
+      "breakpoints": true
     }
   ]
 }

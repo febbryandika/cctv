@@ -41,25 +41,22 @@ export type CameraConfig = {
 }
 
 /** MediaMTX durations — an integer and a unit. Notably no `d`. */
-const DURATION = /^\d+[smh]$/
+export const DURATION = /^\d+[smh]$/
 
 /**
- * A camera slug.
+ * A camera slug, checked when a camera is created from the web.
  *
  * Deliberately narrower than the route validators, because a slug has to
- * survive three different namings and this is the only place that can enforce
- * all three at once:
+ * survive several namings and this is the only place that can enforce them
+ * all at once:
  *
- *   - it is a MediaMTX path name, and MediaMTX splits path names on `_` — which
- *     is why MTX_PATHS_YARD_SUB_SOURCE silently addresses path `yard`, key
- *     `sub_source` (mediamtx.template.yml, verified against v1.20.1);
- *   - it is the middle of an environment variable name, which admits neither a
- *     dash nor a case distinction;
+ *   - it is a MediaMTX path name, and every camera also owns `<slug>_sub`, so a
+ *     slug with no `_` can never collide with another camera's sub path;
  *   - it is a directory under recordings/, and renaming it later means moving
  *     footage and rewriting stream_events and daily_coverage by hand, because
  *     both foreign keys are ON DELETE CASCADE rather than ON UPDATE.
  */
-const SLUG = /^[a-z][a-z0-9]*$/
+export const SLUG = /^[a-z][a-z0-9]*$/
 
 const envName = (slug: string, suffix: string) => `CAMERA_${slug.toUpperCase()}_${suffix}`
 
