@@ -41,3 +41,9 @@ export function defaultDeleteAfter(env: Env = process.env): string {
   }
   return value
 }
+
+/** Seconds in a duration already checked against DURATION, e.g. `168h`. */
+export function durationSeconds(value: string): number {
+  const unit = value.at(-1)
+  return Number.parseInt(value, 10) * (unit === 'h' ? 3600 : unit === 'm' ? 60 : 1)
+}

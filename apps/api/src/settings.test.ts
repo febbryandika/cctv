@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { defaultDeleteAfter, recordingEnabled } from './settings'
+import { defaultDeleteAfter, durationSeconds, recordingEnabled } from './settings'
 
 describe('recordingEnabled', () => {
   it('is off when RECORDING_ENABLED is unset', () => {
@@ -31,5 +31,13 @@ describe('defaultDeleteAfter', () => {
 
   it('refuses a duration MediaMTX would not parse', () => {
     expect(() => defaultDeleteAfter({ RECORD_DELETE_AFTER: '2d' })).toThrow(/RECORD_DELETE_AFTER/)
+  })
+})
+
+describe('durationSeconds', () => {
+  it('reads s, m and h', () => {
+    expect(durationSeconds('90s')).toBe(90)
+    expect(durationSeconds('10m')).toBe(600)
+    expect(durationSeconds('168h')).toBe(604_800)
   })
 })

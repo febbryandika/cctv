@@ -83,12 +83,64 @@ function durationMs(value: unknown): number | null {
   return total
 }
 
+// MediaMTX also never hands a credential back: a source with userinfo comes
+// back as rtsp://<redacted>:<redacted>@host/... (internal/conf/redact.go -
+// each non-empty part of the userinfo is replaced; a hash in the PATH is not).
+// So the desired source is redacted the same way before comparing, or every
+// camera with a password would be replaced - restarted - on every reconcile.
+//
+// The cost: reconcile cannot see a password change on its own. It does not need
+// to - a password is changed through PATCH /cameras/:slug, which replaces the
+// path outright - with one gap: a change saved while MediaMTX was unreachable
+// but still RUNNING keeps the old password until the next MediaMTX restart.
+const REDACTED = '<redacted>'
+
+function redactLikeMediaMtx(url: string): string {
+  const schemeEnd = url.indexOf('://')
+  if (schemeEnd < 0) return url
+  const start = schemeEnd + 3
+  const authorityEnd = url.slice(start).search(/[/?#]/)
+  const authority = authorityEnd < 0 ? url.slice(start) : url.slice(start, start + authorityEnd)
+  const at = authority.lastIndexOf('@')
+  if (at < 0) return url
+
+  const userinfo = authority.slice(0, at)
+  const colon = userinfo.indexOf(':')
+  const user = colon < 0 ? userinfo : userinfo.slice(0, colon)
+  const pass = colon < 0 ? null : userinfo.slice(colon + 1)
+  const hide = (part: string) => (part === '' ? part : REDACTED)
+
+  return (
+    url.slice(0, start) +
+    hide(user) +
+    (pass === null ? '' : `:${hide(pass)}`) +
+    url.slice(start + at)
+  )
+}
+
 function differs(actual: Record<string, unknown>, desired: PathConf): boolean {
   return Object.entries(desired).some(([key, want]) => {
     const have = actual[key]
     if (key === 'recordDeleteAfter') return durationMs(have) !== durationMs(want)
+    if (key === 'source' && typeof want === 'string') {
+      return have !== want && have !== redactLikeMediaMtx(want)
+    }
     return have !== want
   })
+}
+
+// Every config write goes through one queue. Each function below reads
+// MediaMTX's state and then writes based on it, so two running at once - the
+// boot sync and the poller's first tick, or a camera saved from the web while
+// either runs - both see a path missing and both add it, and the loser gets
+// `400 path already exists`. For a save from the web that 400 reads as
+// "MediaMTX rejected this camera" and rolls the save back.
+let queue: Promise<unknown> = Promise.resolve()
+
+function exclusive<T>(step: () => Promise<T>): Promise<T> {
+  const run = queue.then(step, step)
+  queue = run.catch(() => {})
+  return run
 }
 
 /** Configure one path, whether or not MediaMTX already has it. */
@@ -105,14 +157,18 @@ async function upsertPath(name: string, conf: PathConf): Promise<void> {
  * Push one camera's two paths. Throws MediaMtxError: with a status when
  * MediaMTX refused the configuration, without one when it could not be reached.
  */
-export async function applyCamera(camera: CameraConfig, opts: SyncOptions): Promise<void> {
-  for (const [name, conf] of desiredPaths([camera], opts)) await upsertPath(name, conf)
+export function applyCamera(camera: CameraConfig, opts: SyncOptions): Promise<void> {
+  return exclusive(async () => {
+    for (const [name, conf] of desiredPaths([camera], opts)) await upsertPath(name, conf)
+  })
 }
 
 /** Remove one camera's two paths. Already gone counts as done. */
-export async function removeCamera(slug: string): Promise<void> {
-  await deletePath(slug)
-  await deletePath(`${slug}_sub`)
+export function removeCamera(slug: string): Promise<void> {
+  return exclusive(async () => {
+    await deletePath(slug)
+    await deletePath(`${slug}_sub`)
+  })
 }
 
 /**
@@ -123,19 +179,30 @@ export async function removeCamera(slug: string): Promise<void> {
  * only for what differs: an unchanged path is never touched, because touching
  * it would restart it.
  */
-export async function reconcile(): Promise<void> {
-  const want = desiredPaths(await loadEnabledCameras(), currentOptions())
-  const have = await listConfigPaths()
+export function reconcile(): Promise<void> {
+  return exclusive(async () => {
+    const want = desiredPaths(await loadEnabledCameras(), currentOptions())
+    const have = await listConfigPaths()
 
-  for (const [name, conf] of want) {
-    const actual = have.get(name)
-    if (actual === undefined) await addPath(name, conf)
-    else if (differs(actual, conf)) await replacePath(name, conf)
-  }
+    // Path names only in these lines, never a source: it is a credential.
+    for (const [name, conf] of want) {
+      const actual = have.get(name)
+      if (actual === undefined) {
+        await addPath(name, conf)
+        console.log(`sync: added ${name}`)
+      } else if (differs(actual, conf)) {
+        await replacePath(name, conf)
+        console.log(`sync: replaced ${name}`)
+      }
+    }
 
-  for (const name of have.keys()) {
-    if (!want.has(name)) await deletePath(name)
-  }
+    for (const name of have.keys()) {
+      if (!want.has(name)) {
+        await deletePath(name)
+        console.log(`sync: removed ${name}`)
+      }
+    }
+  })
 }
 
 const BOOT_RETRY_MS = 30_000

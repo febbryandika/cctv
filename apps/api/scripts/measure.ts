@@ -25,6 +25,7 @@ import {
   type Span,
 } from '../src/timeline/coverage'
 import { loadEvents } from '../src/timeline/events'
+import { defaultDeleteAfter, durationSeconds } from '../src/settings'
 
 const WINDOW_MS = 24 * 60 * 60 * 1000
 
@@ -320,7 +321,9 @@ const window: Span = { start: now - WINDOW_MS, end: now }
 
 const yml = (await Bun.file(MEDIAMTX_YML).exists()) ? await Bun.file(MEDIAMTX_YML).text() : ''
 const segmentSec = configSeconds(yml, 'recordSegmentDuration', 600)
-const retentionDays = configSeconds(yml, 'recordDeleteAfter', 168 * 3600) / 86_400
+// RECORD_DELETE_AFTER from .env - the API applies it to every camera, so the
+// static mediamtx.yml's fallback is not what the recorder runs with.
+const retentionDays = durationSeconds(defaultDeleteAfter()) / 86_400
 
 const enabled = await db
   .select({ slug: cameras.slug, name: cameras.name })

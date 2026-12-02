@@ -231,3 +231,80 @@ describe('startSync', () => {
     vi.useRealTimers()
   })
 })
+
+describe('concurrent config writes', () => {
+  // Found against a real MediaMTX: the boot sync and the poller's first tick
+  // both saw the paths missing and both added them, and the loser got
+  // `400 path already exists`. A camera saved from the web during that window
+  // would have been rolled back as "rejected".
+  it('two reconciles at once add each path once', async () => {
+    const state = new Map<string, Record<string, unknown>>()
+    loadEnabledCameras.mockResolvedValue([yard])
+    client.listConfigPaths.mockImplementation(async () => new Map(state))
+    client.addPath.mockImplementation(async (name: string, conf: Record<string, unknown>) => {
+      await new Promise((resolve) => setTimeout(resolve, 1))
+      if (state.has(name)) throw new MediaMtxError('exists', { status: 400 })
+      state.set(name, { name, ...conf })
+    })
+
+    await Promise.all([reconcile(), reconcile()])
+
+    expect(client.addPath.mock.calls.map(([name]) => name).sort()).toEqual(['yard', 'yard_sub'])
+  })
+})
+
+describe('reconcile against redacted sources', () => {
+  // Found against a real MediaMTX: /v3/config/paths/list answers a source with
+  // userinfo as rtsp://<redacted>:<redacted>@host/... (internal/conf/redact.go).
+  // Compared raw, every camera with a password "changed" on every reconcile and
+  // was replaced - restarted - at each API boot.
+  it('leaves a path alone when only MediaMTX redaction differs', async () => {
+    const camera = {
+      ...yard,
+      main: 'rtsp://admin:s3cret@10.0.0.5:554/V_ENC_000',
+      sub: 'rtsp://t0ken@10.0.0.5:554/V_ENC_001',
+    }
+    loadEnabledCameras.mockResolvedValue([camera])
+    client.listConfigPaths.mockResolvedValue(
+      new Map([
+        configured('yard', {
+          source: 'rtsp://<redacted>:<redacted>@10.0.0.5:554/V_ENC_000',
+          sourceOnDemand: false,
+          record: false,
+          recordDeleteAfter: '7d',
+        }),
+        configured('yard_sub', {
+          source: 'rtsp://<redacted>@10.0.0.5:554/V_ENC_001',
+          sourceOnDemand: true,
+          record: false,
+        }),
+      ]),
+    )
+
+    await reconcile()
+
+    expect(client.replacePath).not.toHaveBeenCalled()
+    expect(client.addPath).not.toHaveBeenCalled()
+  })
+
+  it('still replaces a path whose host changed', async () => {
+    loadEnabledCameras.mockResolvedValue([
+      { ...yard, main: 'rtsp://admin:s3cret@10.0.0.9:554/V_ENC_000' },
+    ])
+    client.listConfigPaths.mockResolvedValue(
+      new Map([
+        configured('yard', {
+          source: 'rtsp://<redacted>:<redacted>@10.0.0.5:554/V_ENC_000',
+          sourceOnDemand: false,
+          record: false,
+          recordDeleteAfter: '7d',
+        }),
+        configured('yard_sub', { source: yard.sub, sourceOnDemand: true, record: false }),
+      ]),
+    )
+
+    await reconcile()
+
+    expect(client.replacePath.mock.calls.map(([name]) => name)).toEqual(['yard'])
+  })
+})
