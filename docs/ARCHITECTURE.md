@@ -75,30 +75,54 @@ not a feature.
 
 ## The media pipeline
 
-`mediamtx.yml` is **generated**. `mediamtx.template.yml` is tracked;
-`cd apps/api && bun run render:mediamtx` substitutes values from `.env` and
-writes the real config, which is gitignored — see
-[the trust boundary](#the-trust-boundary) for why.
+`mediamtx.yml` is **static and tracked**. It configures no cameras and holds no
+secret: global listeners, the protocols turned off, and `pathDefaults` for what
+is the same on every camera (record format, segment length, record path, and
+`record: no`).
+
+**Cameras live in Postgres and are pushed to MediaMTX at runtime.** The
+operator adds one in Settings; the API stores it with both URLs encrypted
+([the trust boundary](#the-trust-boundary)) and configures its paths through the
+control API (`/v3/config/paths/add|replace|delete`) inside the same request.
+`apps/api/src/mediamtx/sync.ts` owns that: `desiredPaths()` is the pure mapping
+from cameras to path configurations, and `reconcile()` makes MediaMTX match
+the database.
+
+MediaMTX holds API-added paths **in memory only**, so they are gone after it
+restarts. The API reconciles at boot (retried, because `docker compose up -d`
+returns before MediaMTX listens), and the poller reconciles whenever an enabled
+camera's main path is missing from `/v3/paths/list` — at most once a minute, so
+a path MediaMTX keeps refusing cannot keep Postgres awake. A camera whose path is
+missing is **not** recorded as `down` for that tick: a missing path means
+MediaMTX lost its configuration, not that the camera failed, and labelling the
+resulting hole `camera_down` would be the wrong cause. It reads `unknown`.
+
+Two details of the control API decide how `reconcile()` compares, and both were
+found against a running MediaMTX rather than its documentation. It answers
+durations in its own spelling — `168h` comes back as `7d`, `12h` as `12h0m0s` —
+and it never hands a credential back: a source with userinfo comes back as
+`rtsp://<redacted>:<redacted>@host/...`. Compared as strings, every camera
+would look changed, and `replace` **restarts** a path, which is a cut in the
+recording. So durations are compared by value and the desired source is
+redacted the same way before it is compared. Writes are also serialized through
+one queue: the boot sync and the poller's first tick otherwise both add the same
+paths, and the loser's `400 path already exists` would roll back a camera being
+saved from the web as if MediaMTX had refused it.
 
 **Two paths per camera, on purpose**, named after the camera's slug:
 
 | Path | Resolution | Recorded | Pulled |
 |---|---|---|---|
-| `<slug>` | main, high | continuously | always (`sourceOnDemand: no`) |
+| `<slug>` | main, high | when `RECORDING_ENABLED` | always (`sourceOnDemand: no`) |
 | `<slug>_sub` | sub, low bitrate H.264 | never | only while someone watches |
 
-The whole `paths:` block is **generated**. `CAMERAS` in `.env` is an ordered
-list of slugs and `renderPaths()` in `apps/api/src/camera.ts` emits two entries
-for each, so adding a camera is an `.env` edit and a re-render rather than a
-config edit. That function lives in `src/` rather than beside the script that
-calls it for one reason: `vitest.config.ts` covers `src/**` and never
-`scripts/`, and the rendered config is the one artefact here where a silent
-mistake costs a day of footage instead of a stack trace.
+The main path is pulled around the clock even when recording is off: its
+`ready` is the camera's online status.
 
-A slug is constrained to `[a-z][a-z0-9]*` because it has to survive three
-namings at once — a MediaMTX path name, a directory under `RECORDINGS_DIR`, and
-the middle of an environment variable name. That also guarantees no slug can
-ever collide with another slug's `_sub` path.
+A slug is constrained to `[a-z][a-z0-9]*` because it is both a MediaMTX path
+name and a directory under `RECORDINGS_DIR`, and it cannot change once the camera
+has history. The rule also guarantees no slug can ever collide with another
+slug's `_sub` path.
 
 By default live view reads `yard_sub`, so **watching costs almost nothing and a
 viewer can never disturb the recording.** That is enforced by the API rather
@@ -133,32 +157,16 @@ complete, unauthenticated way to read the camera.
 
 ### Development without a camera
 
-Docker Compose runs MediaMTX, Postgres, and one `fakecam` service per camera —
-ffmpeg looping the same H.264 fixture into each path. The fixture is already
-H.264 so `-c copy` works: no transcode, negligible CPU at about 413 kbps each,
-and the streams behave like real cameras. The fakecam list and `CAMERAS` have to
-stay in step, because the generated `paths:` map is exhaustive and MediaMTX
-refuses a publish to a path nobody configured.
+Docker Compose runs MediaMTX and Postgres, plus an opt-in `fakecam` service
+behind the `fake` profile — ffmpeg looping an H.264 fixture into `yard` with
+`-c copy`: no transcode, negligible CPU at about 413 kbps, and a stream that
+behaves like a real camera.
 
-Every source is a render-time value, and none of them is an `MTX_PATHS_*`
-override. That is not a style choice. A sub-stream could never be addressed by
-one: MediaMTX splits path names on `_`, so `MTX_PATHS_YARD_SUB_SOURCE` is parsed
-as path `yard`, key `sub_source`, and discarded **silently**. (Verified against
-v1.20.1: an equivalent `yardsub` path takes the override and `yard_sub` does
-not, and neither `__` nor lowercase escapes it.) And an override on a main path
-was worse than redundant — it won unconditionally over whatever had just been
-rendered, so a real camera URL in `.env` could be discarded at container start
-with nothing said.
-
-So a fake camera is declared the same way a real one is: its
-`CAMERA_<SLUG>_RTSP_MAIN` is the word `publisher`, which lets the matching
-`fakecam` service publish into it, and its `CAMERA_<SLUG>_RTSP_SUB` points at
-MediaMTX's own copy of that path, which it relays on demand — no second ffmpeg,
-no transcode, and the on-demand property is preserved.
-
-A path that pulls from a real camera cannot also accept a publisher, so turn
-that camera's fake off rather than leaving it to retry into a refusal:
-`docker compose up -d --scale fakecam=0`.
+`yard` has to exist as a **Publisher** camera for that to work — a camera that
+accepts a stream pushed into its path instead of pulling one. Add it in Settings
+or with `bun run db:seed -- --demo-camera`. Its sub-stream relays MediaMTX's own
+copy of the path on demand, so live view works with no second ffmpeg. Until the
+camera exists MediaMTX refuses the publish and Compose restarts the container.
 
 `docker compose stop fakecam` produces a genuine recording gap, which is how the
 timeline gets tested without unplugging anything.
@@ -182,12 +190,21 @@ exposed:
 - **A stream URL is a credential.** There is no single URL shape: one camera in
   this family serves `rtsp://<ip>:5543/<md5(ONVIF_PASSWORD)>/live/channel0`,
   another serves `rtsp://<user>:<pass>@<ip>:554/V_ENC_000` on the standard port
-  with credentials in userinfo. Either way the URL carries the secret, so it is
-  configured explicitly in `.env` (`CAMERA_RTSP_MAIN` / `CAMERA_RTSP_SUB`) and
-  never derived from a guessed template — a wrong guess renders a config that
-  starts cleanly and never connects. That is why the rendered `mediamtx.yml` is
-  gitignored while the template is tracked, and why `doctor`, `seed` and
-  `render:mediamtx` all mask both shapes when printing.
+  with credentials in userinfo. Either way the URL carries the secret, so the
+  operator pastes what the camera reports and nothing derives it from a guessed
+  template. The API stores both URLs **encrypted** (AES-256-GCM,
+  `CAMERA_ENCRYPTION_KEY`, the row's slug and column bound in as additional
+  data, so a value copied to another row does not decrypt), returns them to the
+  browser only **masked**, and lets an edit leave a URL empty to keep it — the
+  browser never had it to send back. The key is deliberately not
+  `BETTER_AUTH_SECRET`: rotating that to sign everybody out must not turn every
+  camera URL into noise. Nothing that holds a URL is in a file: `mediamtx.yml`
+  is tracked because it holds none, and `doctor` masks both shapes when it
+  prints.
+- **State-changing routes check the Origin.** CORS preflights JSON writes; Hono's
+  `csrf()` refuses the shapes a plain HTML form could send (form-encoded,
+  multipart, `text/plain`, or no content type) from any other origin, now that
+  `/cameras` can change what the recorder pulls.
 - **The web app never holds a database credential.** It talks to the API; the
   API talks to Postgres.
 - **WHEP session ids are mapped to the session that created them**, and `PATCH`
@@ -263,6 +280,13 @@ no timeline. The only recording-related tables are `stream_events` (up/down
 *transitions* only — polling every 10s and writing every poll would be 8,640
 rows a day of nothing) and `daily_coverage`, which outlives the recordings the
 retention window deletes.
+
+`cameras` is the fleet: one row per camera, added from Settings, with both
+stream URLs held as ciphertext and an optional per-camera retention. Deleting a
+row cascades to its `stream_events` and `daily_coverage` — the record meant to
+outlive the footage — which is why the UI asks first and offers Disable instead.
+While `RECORDING_ENABLED` is off the nightly snapshot does not run: a day of
+zeroes for footage nobody asked for is the one lie `daily_coverage` may not tell.
 
 ## Timeline, gaps, and coverage
 
