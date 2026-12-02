@@ -48,3 +48,16 @@ export function useHealth() {
     refetchInterval: HEALTH_REFETCH_MS,
   })
 }
+
+// No interval: this list changes only when the operator edits it, and every
+// edit invalidates ['cameras'], which is this key's prefix as well.
+export function useCameraSettings() {
+  return useQuery({
+    queryKey: ['cameras', 'config'],
+    queryFn: async ({ signal }) => {
+      const res = await api.cameras.config.$get(undefined, { init: { signal } })
+      if (!res.ok) throw new Error(`GET /cameras/config responded ${res.status}`)
+      return res.json()
+    },
+  })
+}

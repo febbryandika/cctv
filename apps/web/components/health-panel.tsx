@@ -15,15 +15,11 @@ import {
 } from '@/components/ui/table'
 import { formatClock, formatShortDay, humanDuration } from '@/lib/camera-time'
 import { formatCoverage, formatGb, LOW_HEADROOM_DAYS } from '@/lib/format'
-import { HEALTH_REFETCH_MS, useCameras, useHealth } from '@/lib/queries'
+import { HEALTH_REFETCH_MS, useCameras, useCameraSettings, useHealth } from '@/lib/queries'
 import { useNow } from '@/lib/use-now'
 import type { CameraHealth, CoverageDay, HealthResponse } from '@/lib/api'
 import { cn } from '@/lib/utils'
-
-// recordDeleteAfter in mediamtx.template.yml. Displayed, never enforced here —
-// MediaMTX owns retention (docs/ARCHITECTURE.md#the-media-pipeline) and this is
-// a second reader of that file, so it drifts if the template changes.
-const RETENTION_HOURS = 168
+import { RecordingOffBanner } from '@/components/recording-off-banner'
 
 const UPTIME_TICK_MS = 30_000
 
@@ -60,6 +56,7 @@ export function HealthPanel() {
 
   return (
     <div className="flex max-w-[1560px] flex-col gap-4 px-7 pt-5 pb-8">
+      <RecordingOffBanner />
       {data.mediamtx === 'down' ? (
         <p className="text-muted-foreground text-sm">
           MediaMTX is not responding, so live status and 24-hour coverage are unknown rather than
@@ -157,6 +154,9 @@ function CameraRow({
 
 function DiskCard({ disk, checkedAt }: { disk: HealthResponse['disk']; checkedAt: string }) {
   const { freeBytes, totalBytes, bytesPerHour, daysRemaining } = disk
+  // From the API's .env via /cameras/config - a camera can override it, which
+  // the Settings list shows per camera.
+  const retention = useCameraSettings().data?.recordDeleteAfter
 
   const usedFraction =
     freeBytes !== null && totalBytes !== null && totalBytes > 0
@@ -220,10 +220,7 @@ function DiskCard({ disk, checkedAt }: { disk: HealthResponse['disk']; checkedAt
           caption="days until full"
           warn={low}
         />
-        <Figure
-          value={`${RETENTION_HOURS} h`}
-          caption={`retention · recycles at ${RETENTION_HOURS / 24} days`}
-        />
+        <Figure value={retention ?? '—'} caption="default retention · RECORD_DELETE_AFTER" />
       </div>
 
       {daysRemaining === null && bytesPerHour === 0 ? (

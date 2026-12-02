@@ -40,3 +40,8 @@ export type TimelineGap = TimelineResponse['gaps'][number]
 export type HealthResponse = InferResponseType<typeof api.health.$get, 200>
 export type CameraHealth = HealthResponse['cameras'][number]
 export type CoverageDay = CameraHealth['history'][number]
+
+// The Settings list. URLs arrive masked (or null for a Publisher camera) - the
+// API never sends one whole, so the edit form cannot echo one back.
+export type CameraSettingsResponse = InferResponseType<typeof api.cameras.config.$get, 200>
+export type CameraSetting = CameraSettingsResponse['cameras'][number]

@@ -1,39 +1,15 @@
-// A read-only mirror of mediamtx.template.yml, for the Settings screen.
+// A read-only mirror of mediamtx.yml's pathDefaults, for the Settings screen.
 //
-// This is a SECOND reader of that file and it drifts if the template changes —
+// This is a SECOND reader of that file and it drifts if the file changes —
 // there is no endpoint that reports MediaMTX's configuration, and adding one to
 // serve a display-only screen would put a second parser of the media config in
 // a second process for no operational gain. Anything here that stops matching
-// the template is a bug in this file, not in the recorder.
-//
-// Nothing derived from a secret appears here. The RTSP path embeds
-// md5(ONVIF_PASSWORD) (docs/ARCHITECTURE.md#the-trust-boundary), so the SHAPE
-// is written out as literal text and the hash is never interpolated — the web
-// app has never held it and must not start.
+// mediamtx.yml is a bug in this file, not in the recorder. Retention and
+// whether the server records come from the API instead (GET /cameras/config):
+// they live in the API's .env, not in that file.
 
-export const RETENTION_HOURS = 168
 export const SEGMENT_DURATION = '10 minutes'
 export const RECORD_FORMAT = 'fMP4, 1s parts'
-export const RTSP_PORT = 5543
-
-export const RTSP_SHAPE = 'rtsp://<camera-ip>:5543/<md5(ONVIF_PASSWORD)>/live/channelN'
-
-export const STREAMS = [
-  {
-    channel: 'channel0',
-    title: 'Main stream',
-    role: 'recorded continuously',
-    detail: 'sourceOnDemand: no — it must record whether or not anyone is watching',
-    badge: 'record: yes',
-  },
-  {
-    channel: 'channel1',
-    title: 'Sub stream',
-    role: 'live view only',
-    detail: 'sourceOnDemand: yes — pulled only while a browser is connected, and never recorded',
-    badge: 'on demand',
-  },
-] as const
 
 // The last run committed to README.md, reproduced verbatim. It is a record, not
 // a reading: both scripts need a real camera and real elapsed time, so neither
