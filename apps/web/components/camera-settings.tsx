@@ -172,9 +172,7 @@ function CameraRow({
           <span className="truncate text-[13px] font-medium">{camera.name}</span>
           <Mono>{camera.slug}</Mono>
         </div>
-        <div className="text-muted-foreground mt-0.5 truncate font-mono text-[11px]">
-          {camera.kind === 'publisher' ? 'Publisher — fed by a test stream' : camera.main}
-        </div>
+        <CameraSource camera={camera} />
       </div>
       <Switch
         checked={camera.enabled}
@@ -202,6 +200,23 @@ function CameraRow({
         </DropdownMenuContent>
       </DropdownMenu>
     </li>
+  )
+}
+
+function CameraSource({ camera }: { camera: CameraSetting }) {
+  if (camera.kind === 'unreadable') {
+    return (
+      <div className="text-destructive mt-0.5 text-[11px]">
+        Stream URLs do not decrypt with this server&apos;s CAMERA_ENCRYPTION_KEY — edit the camera
+        to enter them again.
+      </div>
+    )
+  }
+
+  return (
+    <div className="text-muted-foreground mt-0.5 truncate font-mono text-[11px]">
+      {camera.kind === 'publisher' ? 'Publisher — fed by a test stream' : camera.main}
+    </div>
   )
 }
 

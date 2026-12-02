@@ -145,7 +145,9 @@ function CameraForm({
 
   const [fields, setFields] = useState<Fields>({
     name: camera?.name ?? '',
-    kind: camera?.kind ?? 'rtsp',
+    // An unreadable camera (its URLs no longer decrypt) is fixed by entering
+    // the URLs again, so it opens on RTSP with both fields required.
+    kind: camera?.kind === 'publisher' ? 'publisher' : 'rtsp',
     main: '',
     sub: '',
     retention: camera?.recordDeleteAfter ?? '',

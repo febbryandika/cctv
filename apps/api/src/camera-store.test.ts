@@ -183,3 +183,51 @@ describe('loadCamera', () => {
     expect(await loadCamera('nope')).toBeNull()
   })
 })
+
+describe('a row that no longer decrypts', () => {
+  const OTHER_KEY = {
+    CAMERA_ENCRYPTION_KEY: btoa(String.fromCharCode(...new Uint8Array(32).fill(8))),
+  }
+
+  async function foreignRow() {
+    return {
+      slug: 'gudang',
+      name: 'Gudang',
+      enabled: true,
+      rtspMain: await encryptSecret(REAL, 'gudang:main', OTHER_KEY),
+      rtspSub: await encryptSecret(REAL, 'gudang:sub', OTHER_KEY),
+      recordDeleteAfter: null,
+    }
+  }
+
+  it('is listed as unreadable instead of failing the whole list', async () => {
+    rows.value = [await foreignRow()]
+
+    expect(await listCameraSettings()).toEqual([
+      expect.objectContaining({ slug: 'gudang', kind: 'unreadable', main: null, sub: null }),
+    ])
+  })
+
+  it('is loaded as unreadable, so it can still be edited or deleted', async () => {
+    rows.value = [await foreignRow()]
+
+    expect(await loadCamera('gudang')).toMatchObject({ kind: 'unreadable', enabled: true })
+  })
+
+  it('is skipped by loadEnabledCameras, so the other cameras still sync', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    rows.value = [
+      await foreignRow(),
+      {
+        slug: 'yard',
+        name: 'Yard',
+        ...(await toStored('yard', { kind: 'publisher' })),
+        recordDeleteAfter: null,
+      },
+    ]
+
+    expect((await loadEnabledCameras()).map((camera) => camera.slug)).toEqual(['yard'])
+    expect(error).toHaveBeenCalledWith(expect.stringContaining('gudang'))
+    error.mockRestore()
+  })
+})

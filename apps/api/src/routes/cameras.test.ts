@@ -370,10 +370,6 @@ describe('PATCH /cameras/:slug', () => {
 
     expect(res.status).toBe(200)
     expect(writes.update[0]).toEqual({ name: 'Gudang Belakang' })
-    expect(sync.applyCamera).toHaveBeenCalledWith(
-      { ...STORED.config, name: 'Gudang Belakang' },
-      expect.anything(),
-    )
   })
 
   it('a partial rtsp source keeps the URL it omits', async () => {
@@ -443,5 +439,68 @@ describe('signed out', () => {
     expect((await app.request('/cameras/gudang', { method: 'DELETE' })).status).toBe(401)
     expect((await app.request('/cameras/config')).status).toBe(401)
     expect(transaction).not.toHaveBeenCalled()
+  })
+})
+
+describe('review fixes', () => {
+  beforeEach(() => {
+    getSession.mockResolvedValue(SESSION)
+    store.loadCamera.mockResolvedValue(STORED)
+  })
+
+  // Replacing a path restarts it - a cut in the recording - and a label is not
+  // part of the path at all.
+  it('PATCH name only does not touch MediaMTX', async () => {
+    const res = await app.request('/cameras/gudang', json('PATCH', { name: 'Gudang Belakang' }))
+
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ slug: 'gudang', synced: true })
+    expect(sync.applyCamera).not.toHaveBeenCalled()
+    expect(sync.removeCamera).not.toHaveBeenCalled()
+  })
+
+  it('PATCH retention still pushes', async () => {
+    await app.request('/cameras/gudang', json('PATCH', { recordDeleteAfter: '336h' }))
+
+    expect(sync.applyCamera).toHaveBeenCalledWith(
+      { ...STORED.config, deleteAfter: '336h' },
+      expect.anything(),
+    )
+  })
+
+  // A row whose URLs no longer decrypt (the key was lost or changed) must stay
+  // editable, so the operator can type the URLs in again.
+  it('an unreadable camera takes new URLs', async () => {
+    store.loadCamera.mockResolvedValue({
+      ...STORED,
+      kind: 'unreadable',
+      config: { ...STORED.config, main: '', sub: '' },
+    })
+
+    const partial = await app.request(
+      '/cameras/gudang',
+      json('PATCH', { source: { kind: 'rtsp', main: REAL } }),
+    )
+    expect(partial.status).toBe(422)
+
+    const full = await app.request(
+      '/cameras/gudang',
+      json('PATCH', { source: { kind: 'rtsp', main: REAL, sub: REAL } }),
+    )
+    expect(full.status).toBe(200)
+    expect(sync.applyCamera.mock.calls.at(-1)?.[0]).toMatchObject({ main: REAL, sub: REAL })
+  })
+
+  it('an unreadable camera is never pushed without new URLs', async () => {
+    store.loadCamera.mockResolvedValue({
+      ...STORED,
+      kind: 'unreadable',
+      config: { ...STORED.config, main: '', sub: '' },
+    })
+
+    const res = await app.request('/cameras/gudang', json('PATCH', { name: 'Gudang 2' }))
+
+    expect(res.status).toBe(200)
+    expect(sync.applyCamera).not.toHaveBeenCalled()
   })
 })

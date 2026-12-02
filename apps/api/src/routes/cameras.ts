@@ -210,7 +210,8 @@ export const camerasRoute = new Hono<SessionEnv>()
         ;({ main, sub } = cameraConfigOf(slug, '', body.source, null))
       } else if (body.source?.kind === 'rtsp') {
         // An omitted URL keeps the stored one - unless the camera was a
-        // publisher, whose stored URLs are not a camera's at all.
+        // publisher, whose stored URLs are not a camera's at all, or its URLs
+        // no longer decrypt.
         const keep = current.kind === 'rtsp'
         const nextMain = body.source.main ?? (keep ? main : undefined)
         const nextSub = body.source.sub ?? (keep ? sub : undefined)
@@ -238,15 +239,29 @@ export const camerasRoute = new Hono<SessionEnv>()
       }
       const enabled = body.enabled ?? current.enabled
 
-      let synced = false
+      // What, if anything, MediaMTX has to be told. Replacing a path RESTARTS
+      // it - a cut in the recording - so a change that is not part of the path
+      // (the name is only a label) touches nothing. A disabled camera keeps its
+      // row and its history, but MediaMTX stops pulling it. A camera whose URLs
+      // no longer decrypt is never pushed until new ones arrive.
+      const touchesPath =
+        body.source !== undefined ||
+        body.enabled !== undefined ||
+        body.recordDeleteAfter !== undefined
+      const pushable = current.kind !== 'unreadable' || body.source !== undefined
+      const step = !touchesPath
+        ? null
+        : !enabled
+          ? () => removeCamera(slug)
+          : pushable
+            ? () => applyCamera(config, currentOptions())
+            : null
+
+      let synced = true
       try {
         await db.transaction(async (tx) => {
           await tx.update(cameras).set(set).where(eq(cameras.slug, slug))
-          // A disabled camera keeps its row and its history, but MediaMTX stops
-          // pulling it - so it is neither watched nor recorded.
-          synced = await push(() =>
-            enabled ? applyCamera(config, currentOptions()) : removeCamera(slug),
-          )
+          if (step) synced = await push(step)
         })
       } catch (error) {
         const refusal = rejected(error)
