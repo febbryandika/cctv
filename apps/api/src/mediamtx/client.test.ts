@@ -1,5 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { clipUrl, getPath, listPaths, listTimespans, MediaMtxError } from './client'
+import {
+  addPath,
+  clipUrl,
+  deletePath,
+  getPath,
+  listConfigPaths,
+  listPaths,
+  listTimespans,
+  MediaMtxError,
+  replacePath,
+} from './client'
 
 // Captured verbatim from a running MediaMTX (GET /v3/paths/list). Trimmed of
 // paths, not of fields: the fields the schema strips are exactly the ones a
@@ -180,5 +190,67 @@ describe('clipUrl', () => {
   // working and seeking silently broken.
   it('asks for mp4, so the moov carries a real duration and the clip can seek', () => {
     expect(new URL(clipUrl('yard', 1787663581029, 300)).searchParams.get('format')).toBe('mp4')
+  })
+})
+
+describe('path configuration', () => {
+  const conf = { source: 'publisher', sourceOnDemand: false, record: false }
+
+  it('addPath POSTs the conf as JSON to /v3/config/paths/add/<name>', async () => {
+    fetchMock.mockResolvedValue(ok({ status: 'ok' }))
+
+    await addPath('yard', conf)
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe('http://127.0.0.1:9997/v3/config/paths/add/yard')
+    expect(init.method).toBe('POST')
+    expect(new Headers(init.headers).get('content-type')).toBe('application/json')
+    expect(JSON.parse(init.body as string)).toEqual(conf)
+  })
+
+  it('replacePath throws with the status and MediaMTX error on a 400', async () => {
+    fetchMock.mockResolvedValue(
+      new Response(JSON.stringify({ status: 'error', error: 'invalid source' }), { status: 400 }),
+    )
+
+    const error = await replacePath('yard', conf).catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(MediaMtxError)
+    expect((error as MediaMtxError).status).toBe(400)
+    expect((error as MediaMtxError).detail).toBe('invalid source')
+  })
+
+  // Deleting a path that is already gone is the outcome the caller wanted.
+  it('deletePath resolves on a 404', async () => {
+    fetchMock.mockResolvedValue(
+      new Response(JSON.stringify({ status: 'error', error: 'path not found' }), { status: 404 }),
+    )
+
+    await expect(deletePath('yard')).resolves.toBeUndefined()
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ method: 'DELETE' })
+  })
+
+  it('an unreachable MediaMTX throws without a status', async () => {
+    fetchMock.mockRejectedValue(new TypeError('fetch failed'))
+
+    const error = await addPath('yard', conf).catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(MediaMtxError)
+    expect((error as MediaMtxError).status).toBeUndefined()
+  })
+
+  it('listConfigPaths keys the configured paths by name, one page of up to 1000', async () => {
+    fetchMock.mockResolvedValue(
+      ok({
+        itemCount: 1,
+        pageCount: 1,
+        items: [{ name: 'yard', source: 'publisher', record: false }],
+      }),
+    )
+
+    const paths = await listConfigPaths()
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      'http://127.0.0.1:9997/v3/config/paths/list?itemsPerPage=1000',
+    )
+    expect(paths.get('yard')).toMatchObject({ source: 'publisher', record: false })
   })
 })

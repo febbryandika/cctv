@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import type { PathConf } from './sync'
 
 // Both loopback (docs/ARCHITECTURE.md#the-trust-boundary): the authenticated
 // API is the only way to reach a stream. The defaults match .env.example so
@@ -19,12 +20,16 @@ const PLAYBACK_URL = process.env.MEDIAMTX_PLAYBACK_URL ?? 'http://127.0.0.1:9996
 const TIMEOUT_MS = 3_000
 
 export class MediaMtxError extends Error {
+  /** HTTP status when MediaMTX answered; absent when it could not be reached. */
   readonly status?: number
+  /** MediaMTX's own `error` string, when it sent one. Never carries a source URL. */
+  readonly detail?: string
 
-  constructor(message: string, options?: ErrorOptions & { status?: number }) {
+  constructor(message: string, options?: ErrorOptions & { status?: number; detail?: string }) {
     super(`mediamtx: ${message}`, options)
     this.name = 'MediaMtxError'
     this.status = options?.status
+    this.detail = options?.detail
   }
 }
 
@@ -90,20 +95,21 @@ export type MediaMtxPath = z.infer<typeof pathSchema>
 // (docs/ARCHITECTURE.md#timeline-gaps-and-coverage).
 export type Timespan = { start: number; end: number }
 
-async function fetchJson(url: string): Promise<unknown> {
+async function fetchJson(url: string, init?: RequestInit): Promise<unknown> {
   let res: Response
   try {
-    res = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_MS) })
+    res = await fetch(url, { ...init, signal: AbortSignal.timeout(TIMEOUT_MS) })
   } catch (cause) {
     throw new MediaMtxError(`${url} - unreachable`, { cause })
   }
 
   if (!res.ok) {
-    const detail = controlErrorSchema.safeParse(await res.json().catch(() => null))
-    throw new MediaMtxError(
-      `${url} - HTTP ${res.status}${detail.success ? `: ${detail.data.error}` : ''}`,
-      { status: res.status },
-    )
+    const body = controlErrorSchema.safeParse(await res.json().catch(() => null))
+    const detail = body.success ? body.data.error : undefined
+    throw new MediaMtxError(`${url} - HTTP ${res.status}${detail ? `: ${detail}` : ''}`, {
+      status: res.status,
+      detail,
+    })
   }
 
   try {
@@ -196,4 +202,57 @@ export function clipUrl(path: string, startMs: number, durationSec: number): str
   })
 
   return `${PLAYBACK_URL}/get?${params}`
+}
+
+// Path CONFIGURATION, as opposed to the runtime state above. Cameras live in
+// Postgres and are pushed to MediaMTX through these (src/mediamtx/sync.ts);
+// MediaMTX holds them in memory only, so they are gone after it restarts.
+//
+// listConfigPaths answers with each path's configured `source`, which for a
+// real camera is its full RTSP URL - a credential. It is read here, on the
+// server, to compare against what should be configured, and must never be
+// logged, proxied or returned (docs/ARCHITECTURE.md#the-trust-boundary).
+
+const configListSchema = z.object({
+  items: z.array(z.looseObject({ name: z.string() })),
+})
+
+/** Every configured path, keyed by name. One page: a fleet is far under 1000 paths. */
+export async function listConfigPaths(): Promise<Map<string, Record<string, unknown>>> {
+  const url = `${CONTROL_URL}/v3/config/paths/list?itemsPerPage=1000`
+  const { items } = parse(configListSchema, await fetchJson(url), url)
+  return new Map(items.map((item) => [item.name, item]))
+}
+
+const sendJson = (method: string, body: PathConf): RequestInit => ({
+  method,
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify(body),
+})
+
+export async function addPath(name: string, conf: PathConf): Promise<void> {
+  await fetchJson(
+    `${CONTROL_URL}/v3/config/paths/add/${encodeURIComponent(name)}`,
+    sendJson('POST', conf),
+  )
+}
+
+/** Replaces the whole path conf. 404 when the path is not configured. */
+export async function replacePath(name: string, conf: PathConf): Promise<void> {
+  await fetchJson(
+    `${CONTROL_URL}/v3/config/paths/replace/${encodeURIComponent(name)}`,
+    sendJson('POST', conf),
+  )
+}
+
+/** Resolves when the path is gone, including when it never existed. */
+export async function deletePath(name: string): Promise<void> {
+  try {
+    await fetchJson(`${CONTROL_URL}/v3/config/paths/delete/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    })
+  } catch (error) {
+    if (error instanceof MediaMtxError && error.status === 404) return
+    throw error
+  }
 }

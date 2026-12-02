@@ -1,6 +1,32 @@
-import { describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { CameraConfig } from '../camera'
-import { desiredPaths } from './sync'
+import { MediaMtxError } from './client'
+import type * as Client from './client'
+import { applyCamera, desiredPaths, reconcile, removeCamera } from './sync'
+
+// The control API and the database are both mocked: reconcile's job is the
+// diff, and that is what these tests pin. MediaMtxError stays real because
+// applyCamera branches on its status.
+const client = vi.hoisted(() => ({
+  listConfigPaths: vi.fn(),
+  addPath: vi.fn(),
+  replacePath: vi.fn(),
+  deletePath: vi.fn(),
+}))
+vi.mock('./client', async (importOriginal) => ({
+  ...(await importOriginal<typeof Client>()),
+  ...client,
+}))
+
+const { loadEnabledCameras } = vi.hoisted(() => ({ loadEnabledCameras: vi.fn() }))
+vi.mock('../camera-store', () => ({ loadEnabledCameras }))
+
+beforeEach(() => {
+  for (const fn of Object.values(client)) fn.mockReset().mockResolvedValue(undefined)
+  loadEnabledCameras.mockReset()
+  delete process.env.RECORDING_ENABLED
+  delete process.env.RECORD_DELETE_AFTER
+})
 
 const yard: CameraConfig = {
   slug: 'yard',
@@ -50,5 +76,124 @@ describe('desiredPaths', () => {
     const paths = desiredPaths([{ ...yard, main }], OFF)
     expect(paths.get('yard')?.source).toBe(main)
     expect(paths.get('yard_sub')?.source).toBe(yard.sub)
+  })
+})
+
+const configured = (name: string, conf: Record<string, unknown>) =>
+  [name, { name, recordFormat: 'fmp4', ...conf }] as const
+
+describe('reconcile', () => {
+  const cam2: CameraConfig = { ...yard, slug: 'cam2', name: 'Cam 2', main: 'rtsp://cam2/main' }
+
+  it('adds, replaces and deletes', async () => {
+    loadEnabledCameras.mockResolvedValue([yard, cam2])
+    client.listConfigPaths.mockResolvedValue(
+      new Map([
+        // MediaMTX answers durations in its own spelling: 168h comes back as 7d.
+        configured('yard', {
+          source: yard.main,
+          sourceOnDemand: false,
+          record: false,
+          recordDeleteAfter: '7d',
+        }),
+        configured('cam2', {
+          source: 'rtsp://old/main',
+          sourceOnDemand: false,
+          record: false,
+          recordDeleteAfter: '7d',
+        }),
+        configured('old', { source: 'publisher' }),
+      ]),
+    )
+
+    await reconcile()
+
+    expect(client.addPath.mock.calls.map(([name]) => name).sort()).toEqual(['cam2_sub', 'yard_sub'])
+    expect(client.replacePath.mock.calls.map(([name]) => name)).toEqual(['cam2'])
+    expect(client.deletePath.mock.calls.map(([name]) => name)).toEqual(['old'])
+  })
+
+  // Replacing a path restarts it, which cuts the recording. A path that only
+  // LOOKS different because MediaMTX respelled a duration must be left alone.
+  it('treats a respelled duration as unchanged', async () => {
+    process.env.RECORD_DELETE_AFTER = '12h'
+    loadEnabledCameras.mockResolvedValue([yard])
+    client.listConfigPaths.mockResolvedValue(
+      new Map([
+        configured('yard', {
+          source: yard.main,
+          sourceOnDemand: false,
+          record: false,
+          recordDeleteAfter: '12h0m0s',
+        }),
+        configured('yard_sub', {
+          source: yard.sub,
+          sourceOnDemand: true,
+          record: false,
+          recordDeleteAfter: '7d',
+        }),
+      ]),
+    )
+
+    await reconcile()
+
+    expect(client.addPath).not.toHaveBeenCalled()
+    expect(client.replacePath).not.toHaveBeenCalled()
+    expect(client.deletePath).not.toHaveBeenCalled()
+  })
+
+  it('replaces a path whose recording flag is stale', async () => {
+    process.env.RECORDING_ENABLED = 'true'
+    loadEnabledCameras.mockResolvedValue([yard])
+    client.listConfigPaths.mockResolvedValue(
+      new Map([
+        configured('yard', {
+          source: yard.main,
+          sourceOnDemand: false,
+          record: false,
+          recordDeleteAfter: '7d',
+        }),
+        configured('yard_sub', { source: yard.sub, sourceOnDemand: true, record: false }),
+      ]),
+    )
+
+    await reconcile()
+
+    expect(client.replacePath).toHaveBeenCalledWith(
+      'yard',
+      expect.objectContaining({ record: true }),
+    )
+    expect(client.replacePath).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('applyCamera', () => {
+  it('replaces both paths', async () => {
+    await applyCamera(yard, OFF)
+
+    expect(client.replacePath.mock.calls.map(([name]) => name)).toEqual(['yard', 'yard_sub'])
+    expect(client.addPath).not.toHaveBeenCalled()
+  })
+
+  it('falls back to add on 404', async () => {
+    client.replacePath.mockRejectedValue(new MediaMtxError('not found', { status: 404 }))
+
+    await applyCamera(yard, OFF)
+
+    expect(client.addPath.mock.calls.map(([name]) => name)).toEqual(['yard', 'yard_sub'])
+  })
+
+  it('lets a rejection through', async () => {
+    client.replacePath.mockRejectedValue(new MediaMtxError('bad', { status: 400 }))
+
+    await expect(applyCamera(yard, OFF)).rejects.toMatchObject({ status: 400 })
+  })
+})
+
+describe('removeCamera', () => {
+  it('deletes both paths', async () => {
+    await removeCamera('yard')
+
+    expect(client.deletePath.mock.calls.map(([name]) => name)).toEqual(['yard', 'yard_sub'])
   })
 })

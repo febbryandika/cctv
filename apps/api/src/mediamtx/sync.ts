@@ -1,4 +1,7 @@
 import type { CameraConfig } from '../camera'
+import { loadEnabledCameras } from '../camera-store'
+import { defaultDeleteAfter, recordingEnabled } from '../settings'
+import { addPath, deletePath, listConfigPaths, MediaMtxError, replacePath } from './client'
 
 // Cameras live in Postgres and are edited from the web; MediaMTX learns about
 // them through its control API (/v3/config/paths/*), never through a rendered
@@ -53,4 +56,84 @@ export function desiredPaths(cameras: CameraConfig[], opts: SyncOptions): Map<st
   }
 
   return paths
+}
+
+/** What the server's settings say right now. */
+export const currentOptions = (): SyncOptions => ({
+  recording: recordingEnabled(),
+  deleteAfter: defaultDeleteAfter(),
+})
+
+// MediaMTX hands durations back in its own spelling - 168h as `7d`, 12h as
+// `12h0m0s` - so a string comparison would call every camera changed and
+// replace it. Replacing a path RESTARTS it, which is a cut in the recording, so
+// durations are compared by value.
+const UNIT_MS: Record<string, number> = { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1000, ms: 1 }
+
+function durationMs(value: unknown): number | null {
+  if (typeof value !== 'string' || value === '') return null
+  let total = 0
+  let rest = value
+  while (rest !== '') {
+    const match = /^(\d+(?:\.\d+)?)(ms|d|h|m|s)/.exec(rest)
+    if (!match) return null
+    total += Number(match[1]) * UNIT_MS[match[2]!]!
+    rest = rest.slice(match[0].length)
+  }
+  return total
+}
+
+function differs(actual: Record<string, unknown>, desired: PathConf): boolean {
+  return Object.entries(desired).some(([key, want]) => {
+    const have = actual[key]
+    if (key === 'recordDeleteAfter') return durationMs(have) !== durationMs(want)
+    return have !== want
+  })
+}
+
+/** Configure one path, whether or not MediaMTX already has it. */
+async function upsertPath(name: string, conf: PathConf): Promise<void> {
+  try {
+    await replacePath(name, conf)
+  } catch (error) {
+    if (!(error instanceof MediaMtxError && error.status === 404)) throw error
+    await addPath(name, conf)
+  }
+}
+
+/**
+ * Push one camera's two paths. Throws MediaMtxError: with a status when
+ * MediaMTX refused the configuration, without one when it could not be reached.
+ */
+export async function applyCamera(camera: CameraConfig, opts: SyncOptions): Promise<void> {
+  for (const [name, conf] of desiredPaths([camera], opts)) await upsertPath(name, conf)
+}
+
+/** Remove one camera's two paths. Already gone counts as done. */
+export async function removeCamera(slug: string): Promise<void> {
+  await deletePath(slug)
+  await deletePath(`${slug}_sub`)
+}
+
+/**
+ * Make MediaMTX's paths match the enabled cameras in Postgres.
+ *
+ * mediamtx.yml configures no paths at all, so every configured path is one this
+ * app pushed, and a path no enabled camera wants is deleted. Sequential, and
+ * only for what differs: an unchanged path is never touched, because touching
+ * it would restart it.
+ */
+export async function reconcile(): Promise<void> {
+  const want = desiredPaths(await loadEnabledCameras(), currentOptions())
+  const have = await listConfigPaths()
+
+  for (const [name, conf] of want) {
+    const actual = have.get(name)
+    if (actual === undefined) await addPath(name, conf)
+    else if (differs(actual, conf)) await replacePath(name, conf)
+  }
+
+  for (const name of have.keys()) {
+    if (!want.has(name)) await deletePath(name)
+  }
 }
