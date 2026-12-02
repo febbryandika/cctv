@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { CameraConfig } from '../camera'
 import { MediaMtxError } from './client'
 import type * as Client from './client'
-import { applyCamera, desiredPaths, reconcile, removeCamera } from './sync'
+import { applyCamera, desiredPaths, reconcile, removeCamera, startSync } from './sync'
 
 // The control API and the database are both mocked: reconcile's job is the
 // diff, and that is what these tests pin. MediaMtxError stays real because
@@ -18,12 +18,16 @@ vi.mock('./client', async (importOriginal) => ({
   ...client,
 }))
 
-const { loadEnabledCameras } = vi.hoisted(() => ({ loadEnabledCameras: vi.fn() }))
-vi.mock('../camera-store', () => ({ loadEnabledCameras }))
+const { loadEnabledCameras, encryptLegacyRows } = vi.hoisted(() => ({
+  loadEnabledCameras: vi.fn(),
+  encryptLegacyRows: vi.fn(),
+}))
+vi.mock('../camera-store', () => ({ loadEnabledCameras, encryptLegacyRows }))
 
 beforeEach(() => {
   for (const fn of Object.values(client)) fn.mockReset().mockResolvedValue(undefined)
   loadEnabledCameras.mockReset()
+  encryptLegacyRows.mockReset().mockResolvedValue(0)
   delete process.env.RECORDING_ENABLED
   delete process.env.RECORD_DELETE_AFTER
 })
@@ -195,5 +199,35 @@ describe('removeCamera', () => {
     await removeCamera('yard')
 
     expect(client.deletePath.mock.calls.map(([name]) => name)).toEqual(['yard', 'yard_sub'])
+  })
+})
+
+describe('startSync', () => {
+  // `docker compose up -d` returns before MediaMTX listens, and `bun dev` runs
+  // right after it: the first attempt failing is the normal case.
+  it('retries every 30s until reconcile succeeds', async () => {
+    vi.useFakeTimers()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    loadEnabledCameras.mockResolvedValue([])
+    client.listConfigPaths
+      .mockRejectedValueOnce(new MediaMtxError('unreachable'))
+      .mockResolvedValue(new Map())
+
+    startSync()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(client.listConfigPaths).toHaveBeenCalledTimes(1)
+    // Rows from the .env era are encrypted before the first sync reads them.
+    expect(encryptLegacyRows.mock.invocationCallOrder[0]).toBeLessThan(
+      loadEnabledCameras.mock.invocationCallOrder[0]!,
+    )
+
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(client.listConfigPaths).toHaveBeenCalledTimes(2)
+
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(client.listConfigPaths).toHaveBeenCalledTimes(2)
+
+    warn.mockRestore()
+    vi.useRealTimers()
   })
 })

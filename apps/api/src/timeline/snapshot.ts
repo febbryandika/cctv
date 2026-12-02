@@ -2,6 +2,7 @@ import { eq } from 'drizzle-orm'
 import { db } from '../db'
 import { cameras, dailyCoverage } from '../db/schema'
 import { listTimespans, MediaMtxError } from '../mediamtx/client'
+import { recordingEnabled } from '../settings'
 import { coverage, gaps, TOLERANCE_MS, type Span } from './coverage'
 import { bytesIn, listSegments, type Segment } from './disk'
 
@@ -332,6 +333,15 @@ function schedule(): void {
 export function startSnapshot(): void {
   if (started) return
   started = true
+
+  // Nothing is being recorded, so every day would snapshot as coverage 0 - a
+  // camera that "failed" all day when nothing ever asked it to record. That is
+  // the one lie daily_coverage may not tell. The process restarts when .env
+  // changes, so this is read once.
+  if (!recordingEnabled()) {
+    console.log('snapshot: RECORDING_ENABLED is off, nightly coverage snapshot not scheduled')
+    return
+  }
 
   void backfillAtBoot()
   schedule()

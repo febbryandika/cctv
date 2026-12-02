@@ -1,5 +1,5 @@
 import type { CameraConfig } from '../camera'
-import { loadEnabledCameras } from '../camera-store'
+import { encryptLegacyRows, loadEnabledCameras } from '../camera-store'
 import { defaultDeleteAfter, recordingEnabled } from '../settings'
 import { addPath, deletePath, listConfigPaths, MediaMtxError, replacePath } from './client'
 
@@ -136,4 +136,48 @@ export async function reconcile(): Promise<void> {
   for (const name of have.keys()) {
     if (!want.has(name)) await deletePath(name)
   }
+}
+
+const BOOT_RETRY_MS = 30_000
+const BOOT_ATTEMPTS = 10
+
+/**
+ * The boot sync, retried until it succeeds.
+ *
+ * `docker compose up -d` returns when the containers are CREATED, not when
+ * MediaMTX is listening, and `bun dev` runs right after it - so the first
+ * attempt failing is the normal case on a fresh start, not an edge one. The
+ * same posture as backfillAtBoot in timeline/snapshot.ts. After that the poller
+ * reconciles whenever a camera's path goes missing.
+ */
+async function syncAtBoot(attempt = 1): Promise<void> {
+  try {
+    // Rows an older seed copied out of .env hold plaintext URLs. Encrypted
+    // here, before the first read, and inside the retry - Postgres losing the
+    // same boot race must not leave them unreadable until the next restart.
+    const legacy = await encryptLegacyRows()
+    if (legacy > 0) console.log(`sync: encrypted the stream URLs of ${legacy} camera(s)`)
+
+    await reconcile()
+    console.log('sync: MediaMTX paths match the cameras in the database')
+  } catch (error) {
+    if (attempt >= BOOT_ATTEMPTS) {
+      console.error(`sync: gave up after ${attempt} attempts, the poller will retry -`, error)
+      return
+    }
+    console.warn(
+      `sync: MediaMTX not ready (${error instanceof Error ? error.message : String(error)}), ` +
+        `retrying in ${BOOT_RETRY_MS / 1000}s`,
+    )
+    setTimeout(() => void syncAtBoot(attempt + 1), BOOT_RETRY_MS)
+  }
+}
+
+let started = false
+
+/** Started from src/server.ts, never from src/index.ts. */
+export function startSync(): void {
+  if (started) return
+  started = true
+  void syncAtBoot()
 }
