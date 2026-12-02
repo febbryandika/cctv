@@ -12,8 +12,10 @@ const run = promisify(execFile)
 // apps/web/e2e.
 const repoRoot = () => path.resolve(test.info().project.testDir, '..', '..', '..')
 
+// `--profile fake` on every call: fakecam sits behind that profile, and the
+// harness only ever addresses it.
 export const compose = (args: string[]) =>
-  run('docker', ['compose', ...args], { cwd: repoRoot(), timeout: 90_000 })
+  run('docker', ['compose', '--profile', 'fake', ...args], { cwd: repoRoot(), timeout: 90_000 })
 
 const MEDIAMTX_URL = process.env.MEDIAMTX_API_URL ?? 'http://127.0.0.1:9997'
 
@@ -60,10 +62,10 @@ export async function waitForYard(ready: boolean, timeoutMs: number): Promise<nu
 /**
  * Why `docker compose stop fakecam` might not interrupt anything, or null.
  *
- * `yard` can be fed two ways. Compose's default is `publisher`, and fakecam
- * PUSHES to it - so stopping fakecam stops the recording, which is the entire
- * premise of gap.spec.ts. But .env may set MTX_PATHS_YARD_SOURCE to a real
- * camera, and then MediaMTX PULLS: fakecam is irrelevant, stopping it changes
+ * `yard` can be fed two ways. As a Publisher camera, fakecam PUSHES to it - so
+ * stopping fakecam stops the recording, which is the entire premise of
+ * gap.spec.ts. But `yard` may be an RTSP camera in Settings, and then MediaMTX
+ * PULLS: fakecam is irrelevant, stopping it changes
  * nothing at all, and a loosely written test would report green having proved
  * nothing. That is the exact dishonesty this product exists to prevent, so it
  * is worth refusing to run over.
@@ -78,11 +80,14 @@ export async function fakecamPrecondition(): Promise<string | null> {
   }
 
   if (!yard) {
-    return '`yard` is not configured in MediaMTX. Run `cd apps/api && bun run render:mediamtx`, then `docker compose up -d`.'
+    return (
+      '`yard` is not configured in MediaMTX. Add it in Settings as a Publisher camera, or ' +
+      '`cd apps/api && bun run db:seed -- --demo-camera`, with the API running.'
+    )
   }
 
   if (!yard.ready) {
-    return '`yard` is not recording, so there is nothing to interrupt - `docker compose up -d fakecam`.'
+    return '`yard` is not live, so there is nothing to interrupt - `docker compose --profile fake up -d`.'
   }
 
   // rtspSession means something is publishing INTO us, which is fakecam.
@@ -93,8 +98,7 @@ export async function fakecamPrecondition(): Promise<string | null> {
     return (
       `\`yard\` is PULLED (source.type=${yard.source?.type ?? 'null'}), not published by fakecam. ` +
       'Stopping fakecam cannot interrupt a stream MediaMTX pulls for itself. ' +
-      'Set CAMERA_YARD_RTSP_MAIN=publisher in .env, then ' +
-      '`cd apps/api && bun run render:mediamtx` and `docker compose up -d`.'
+      'Set its source to Publisher in Settings, then `docker compose --profile fake up -d`.'
     )
   }
 

@@ -96,24 +96,20 @@ jobs:
 
       # .env.example already points at the Compose Postgres, ships the seeded
       # operator credentials the suite defaults to, and lists localhost:3100 -
-      # Playwright's port - in WEB_ORIGIN, so a clean clone needs no edits.
+      # Playwright's port - in WEB_ORIGIN, so a clean clone needs no edits
+      # beyond the two below.
       #
-      # It also ships all seven cameras with CAMERA_<SLUG>_RTSP_MAIN=publisher,
-      # so the rendered config gives every path a publisher and the seven
-      # fakecam services are what feed them. That is what makes the gap test
-      # meaningful here: e2e/signed-in/gap.spec.ts hard-fails on CI if `yard` is
-      # pulled from a real camera instead, because stopping fakecam would then
-      # prove nothing.
-      #
-      # Seven `-c copy` ffmpeg containers is ~430 MB of footage across this job
-      # and no transcode. If the runner ever struggles, the lever is fewer
-      # cameras in .env.example, not a longer timeout.
+      # RECORDING_ENABLED=true because the playback specs need footage, which
+      # .env.example's `false` would never write. CAMERA_ENCRYPTION_KEY is a
+      # throwaway: it only has to encrypt the demo camera for this run.
       #
       # drizzle.config.ts loads this same file from the repo root, so it has to
       # exist before db:migrate as well as before `docker compose up`.
       - name: Configure
         run: |
           cp .env.example .env
+          sed -i 's/^RECORDING_ENABLED=.*/RECORDING_ENABLED=true/' .env
+          sed -i "s|^CAMERA_ENCRYPTION_KEY=.*|CAMERA_ENCRYPTION_KEY=$(openssl rand -base64 32)|" .env
           mkdir -p recordings
 
       # Both installs, for the reason the `web` job documents: apps/web
@@ -123,15 +119,12 @@ jobs:
       - run: bun install --frozen-lockfile
         working-directory: apps/api
 
-      # mediamtx.yml is generated and gitignored; Compose deliberately fails on
-      # the bind mount if it does not exist, rather than starting MediaMTX on
-      # its defaults with recording off.
-      - run: bun run render:mediamtx
-        working-directory: apps/api
+      # One fake camera, publishing the fixture into `yard`. It is refused until
+      # the API has pushed `yard` to MediaMTX, and Compose restarts it until
+      # then - so its readiness is checked after the API starts, below.
+      - run: docker compose --profile fake up -d
 
-      - run: docker compose up -d
-
-      - name: Wait for the stack
+      - name: Wait for Postgres and MediaMTX
         run: |
           wait_for() {
             timeout "$1" bash -c "until $2; do sleep 2; done" \
@@ -139,14 +132,15 @@ jobs:
           }
           wait_for 120 'docker compose exec -T postgres pg_isready -U ronda -d ronda' 'postgres'
           wait_for 120 'curl -sf http://127.0.0.1:9997/v3/paths/list > /dev/null' 'the mediamtx control API'
-          # `ready` AND published by a session - the same precondition
-          # gap.spec.ts refuses to run without - checked here so a broken
-          # fixture fails in a step that names it rather than inside a browser.
-          wait_for 120 'curl -sf http://127.0.0.1:9997/v3/paths/list | jq -e ".items[] | select(.name == \"yard\" and .ready and .source.type == \"rtspSession\")" > /dev/null' 'fakecam to publish yard'
 
       - run: bun run db:migrate
         working-directory: apps/api
-      - run: bun run db:seed
+      # --demo-camera adds `yard` as a Publisher camera. Cameras are otherwise
+      # added from Settings, and the suite needs one that fakecam can feed and
+      # gap.spec.ts can interrupt. gap.spec.ts hard-fails on CI if `yard` is
+      # pulled from a real camera instead, because stopping fakecam would then
+      # prove nothing.
+      - run: bun run db:seed -- --demo-camera
         working-directory: apps/api
 
       # src/server.ts, NOT `bun dev`: dev adds --watch, and more importantly the
@@ -158,6 +152,15 @@ jobs:
         run: |
           nohup bun --env-file=../../.env src/server.ts > "$RUNNER_TEMP/api.log" 2>&1 &
           timeout 60 bash -c 'until curl -sf http://127.0.0.1:3001/ > /dev/null; do sleep 1; done'
+
+      # The API pushes `yard` to MediaMTX at boot; only then can fakecam publish
+      # into it. `ready` AND published by a session - the same precondition
+      # gap.spec.ts refuses to run without - checked here so a broken fixture
+      # fails in a step that names it rather than inside a browser.
+      - name: Wait for fakecam to publish yard
+        run: |
+          timeout 180 bash -c 'until curl -sf http://127.0.0.1:9997/v3/paths/list | jq -e ".items[] | select(.name == \"yard\" and .ready and .source.type == \"rtspSession\")" > /dev/null; do sleep 2; done' \
+            || { echo "::error::timed out waiting for fakecam to publish yard"; exit 1; }
 
       - run: pnpm install --frozen-lockfile
         working-directory: apps/web
