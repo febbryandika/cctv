@@ -2,6 +2,7 @@ import { desc, eq } from 'drizzle-orm'
 import { db } from '../db'
 import { cameras, streamEvents } from '../db/schema'
 import { listPaths, type MediaMtxPath } from './client'
+import { reconcile } from './sync'
 
 // The up/down audit trail (docs/ARCHITECTURE.md#observability). Every row here
 // is what turns an anonymous hole in the timeline into "the camera went down at
@@ -41,6 +42,27 @@ let known: Map<string, Kind> | null = null
 // and stream_events has no unique constraint to catch the duplicate. Set
 // synchronously before the first await, which is what makes it work.
 let polling = false
+
+// A path MediaMTX keeps refusing would otherwise cost a database read and a
+// round of config calls every tick, forever - and on Neon's Free plan, a
+// compute that never sleeps (db/index.ts). One attempt a minute is plenty to
+// recover from a MediaMTX restart.
+const RECONCILE_MIN_INTERVAL_MS = 60_000
+let lastReconcile = -Infinity
+
+// Set by invalidateCameras(), consumed at the start of the next tick. A flag
+// rather than clearing `known` directly: a tick already in flight holds on to
+// `known` across awaits, and nulling it under that tick would crash it.
+let stale = false
+
+/**
+ * Re-read the camera list on the next tick. Called after every camera write
+ * from the web, so a camera added, disabled or deleted is polled - or not - from
+ * the next tick on rather than from the next restart.
+ */
+export function invalidateCameras(): void {
+  stale = true
+}
 
 // A boolean rather than the timer handle: nothing ever stops the poller - the
 // process is the lifecycle (docs/ARCHITECTURE.md#why-a-separate-api-server) -
@@ -137,20 +159,20 @@ export function transitions(known: ReadonlyMap<string, Kind>, paths: MediaMtxPat
   for (const [slug, last] of known) {
     const path = byName.get(slug)
 
+    // No path is not a camera going down. Paths are pushed at runtime
+    // (./sync.ts) and MediaMTX forgets them when it restarts, so a missing path
+    // means MediaMTX lost its configuration - pollOnce reconciles, and the
+    // camera is judged again once its path is back. Recording it as `down`
+    // would blame the camera for a restart and label the gap camera_down.
+    if (path === undefined) continue
+
     // `ready`, never `online`. MediaMTX reports online: true for an idle
     // on-demand path, so `online` would call a camera that has been down for
     // hours live; it is deliberately absent from the Zod schema in client.ts.
-    const kind: Kind = path?.ready ? 'up' : 'down'
+    const kind: Kind = path.ready ? 'up' : 'down'
     if (kind === last) continue
 
-    // "MediaMTX has forgotten this path" and "the publisher went away" are
-    // different failures - the first means the config changed under us - and
-    // the detail column exists to say which.
-    out.push({
-      slug,
-      kind,
-      detail: path === undefined ? 'path not present in mediamtx' : null,
-    })
+    out.push({ slug, kind, detail: null })
   }
 
   return out
@@ -164,6 +186,11 @@ export async function pollOnce(): Promise<void> {
   polling = true
 
   try {
+    if (stale) {
+      stale = false
+      known = null
+    }
+
     if (!known) {
       try {
         known = await initialise()
@@ -188,6 +215,19 @@ export async function pollOnce(): Promise<void> {
       // untouched, so the transition is still detected once MediaMTX answers.
       console.error('poller: control API unreachable -', error)
       return
+    }
+
+    // MediaMTX restarted and forgot the paths this app pushed, or never got
+    // them. Put them back; the cameras concerned are skipped by transitions()
+    // this tick and judged on the next one.
+    if ([...known.keys()].some((slug) => !paths.some((path) => path.name === slug))) {
+      const now = Date.now()
+      if (now - lastReconcile >= RECONCILE_MIN_INTERVAL_MS) {
+        lastReconcile = now
+        await reconcile().catch((error: unknown) => {
+          console.error('poller: reconcile failed -', error)
+        })
+      }
     }
 
     // One instant, shared by every row this tick writes, captured after the

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MediaMtxError } from '../mediamtx/client'
 import type * as MediaMtxClient from '../mediamtx/client'
 import type * as Disk from './disk'
@@ -403,5 +403,31 @@ describe('runSnapshot', () => {
     await expect(runSnapshot(now)).resolves.toBe(false)
 
     logged.mockRestore()
+  })
+})
+
+describe('startSnapshot', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+    delete process.env.RECORDING_ENABLED
+  })
+
+  // Every day with recording off would otherwise be snapshotted as coverage 0 -
+  // a camera that "failed" all day when nothing was ever asked to record.
+  it('does nothing when recording is off', async () => {
+    vi.useFakeTimers()
+    delete process.env.RECORDING_ENABLED
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    vi.resetModules()
+    const { startSnapshot } = await import('./snapshot')
+    select.mockClear()
+
+    startSnapshot()
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(select).not.toHaveBeenCalled()
+    expect(vi.getTimerCount()).toBe(0)
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('RECORDING_ENABLED'))
+    log.mockRestore()
   })
 })

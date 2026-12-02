@@ -1,6 +1,8 @@
 'use client'
 
+import Link from 'next/link'
 import { useState } from 'react'
+import { RecordingOffBanner } from '@/components/recording-off-banner'
 import { Timeline } from '@/components/timeline'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
@@ -41,9 +43,17 @@ export function RecordingsBrowser({
     return (
       <div className="px-7 py-6">
         <p className="text-muted-foreground text-sm">
-          {isError
-            ? 'Could not reach the API, so there is no camera list to browse.'
-            : 'No cameras are configured. Run `bun run db:seed`.'}
+          {isError ? (
+            'Could not reach the API, so there is no camera list to browse.'
+          ) : (
+            <>
+              No cameras yet.{' '}
+              <Link href="/settings" className="text-foreground underline underline-offset-4">
+                Add one in Settings
+              </Link>
+              .
+            </>
+          )}
         </p>
       </div>
     )
@@ -57,6 +67,9 @@ export function RecordingsBrowser({
 
   return (
     <div className="flex flex-col">
+      <div className="px-7 pt-5 empty:hidden">
+        <RecordingOffBanner />
+      </div>
       {/* One camera needs no picker, and drawing a single tab would just be
           furniture. */}
       {data.cameras.length > 1 ? (

@@ -1,5 +1,6 @@
 'use client'
 
+import Link from 'next/link'
 import { useEffect, useState } from 'react'
 import { LivePlayer } from '@/components/live-player'
 import { StatCard } from '@/components/stat'
@@ -65,6 +66,21 @@ export function CameraList() {
       <div className="flex flex-1 items-center justify-center px-7 py-6">
         <p className="text-muted-foreground text-sm">
           Could not reach the API. Retrying every {CAMERAS_REFETCH_MS / 1000} seconds.
+        </p>
+      </div>
+    )
+  }
+
+  // A fresh install has no cameras until the operator adds one in Settings.
+  if (data.cameras.length === 0) {
+    return (
+      <div className="flex flex-1 flex-col items-center justify-center gap-2 px-7 py-6 text-center">
+        <p className="text-sm font-medium">No cameras yet.</p>
+        <p className="text-muted-foreground text-sm">
+          <Link href="/settings" className="text-foreground underline underline-offset-4">
+            Add one in Settings
+          </Link>{' '}
+          with the stream URLs your camera reports.
         </p>
       </div>
     )

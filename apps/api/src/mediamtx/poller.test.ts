@@ -63,6 +63,11 @@ vi.mock('./client', async (importOriginal) => ({
   listPaths,
 }))
 
+// Pushing paths to MediaMTX is sync.test.ts's subject. Here it is only WHEN the
+// poller asks for it.
+const { reconcile } = vi.hoisted(() => ({ reconcile: vi.fn() }))
+vi.mock('./sync', () => ({ reconcile }))
+
 // Integer literals, never new Date('...'): the suite runs under both TZ=UTC and
 // TZ=Asia/Jakarta and must produce identical output.
 const NOW = 1787884259000 // 2026-08-28T02:30:59Z
@@ -107,6 +112,7 @@ beforeEach(() => {
   select.mockClear()
   insert.mockClear()
   listPaths.mockReset().mockResolvedValue([YARD_UP, SUB_IDLE])
+  reconcile.mockReset().mockResolvedValue(undefined)
   vi.useFakeTimers()
   vi.setSystemTime(NOW)
   errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
@@ -150,12 +156,14 @@ describe('transitions', () => {
     expect(transitions(KNOWN_DOWN, [YARD_UP])).toEqual([{ slug: 'yard', kind: 'up', detail: null }])
   })
 
-  it('treats a camera absent from the path list as down, and says so', async () => {
+  // Paths are pushed at runtime and MediaMTX forgets them when it restarts. A
+  // missing path says MediaMTX lost its configuration, not that the camera went
+  // down, so it is no transition at all - pollOnce reconciles instead.
+  it('skips a camera absent from the path list', async () => {
     const { transitions } = await load()
 
-    expect(transitions(KNOWN_UP, [])).toEqual([
-      { slug: 'yard', kind: 'down', detail: 'path not present in mediamtx' },
-    ])
+    expect(transitions(KNOWN_UP, [])).toEqual([])
+    expect(transitions(KNOWN_DOWN, [])).toEqual([])
   })
 
   // The highest-value case here. stream_events.cameraSlug references
@@ -511,5 +519,73 @@ describe('startPoller', () => {
 
     // Two, not three: the second startPoller() did not open a second interval.
     expect(listPaths).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('a camera whose path is missing', () => {
+  it('skips transitions for cameras whose path is missing and reconciles', async () => {
+    primeInit(['yard', 'gate'], ['up', 'up'])
+    listPaths.mockResolvedValue([path('gate', false)])
+    const { pollOnce } = await load()
+
+    await pollOnce()
+
+    expect(reconcile).toHaveBeenCalledOnce()
+    // gate's path is present and down: that is still a transition.
+    expect(inserted).toHaveLength(1)
+    expect(inserted[0]).toMatchObject({ cameraSlug: 'gate', kind: 'down' })
+  })
+
+  // A path MediaMTX keeps refusing would otherwise mean a database read and a
+  // round of config calls every ten seconds, forever.
+  it('reconciles at most once a minute', async () => {
+    primeInit(['yard'], ['up'])
+    listPaths.mockResolvedValue([])
+    const { pollOnce } = await load()
+
+    await pollOnce()
+    vi.setSystemTime(NOW + 30_000)
+    await pollOnce()
+    expect(reconcile).toHaveBeenCalledTimes(1)
+
+    vi.setSystemTime(NOW + 61_000)
+    await pollOnce()
+    expect(reconcile).toHaveBeenCalledTimes(2)
+  })
+
+  it('survives a failed reconcile', async () => {
+    primeInit(['yard'], ['up'])
+    listPaths.mockResolvedValue([])
+    reconcile.mockRejectedValue(new Error('mediamtx: unreachable'))
+    const { pollOnce } = await load()
+
+    await expect(pollOnce()).resolves.toBeUndefined()
+    expect(inserted).toHaveLength(0)
+  })
+
+  it('does not reconcile when every camera has its path', async () => {
+    primeInit(['yard'], ['up'])
+    const { pollOnce } = await load()
+
+    await pollOnce()
+
+    expect(reconcile).not.toHaveBeenCalled()
+  })
+})
+
+describe('invalidateCameras', () => {
+  it('re-reads the camera list on the next tick', async () => {
+    primeInit(['yard'], ['up'])
+    const { invalidateCameras, pollOnce } = await load()
+    await pollOnce()
+    const reads = select.mock.calls.length
+
+    primeInit(['yard', 'gate'], ['up', 'up'])
+    listPaths.mockResolvedValue([YARD_UP, path('gate', false)])
+    invalidateCameras()
+    await pollOnce()
+
+    expect(select.mock.calls.length).toBe(reads + 3)
+    expect(inserted).toEqual([expect.objectContaining({ cameraSlug: 'gate', kind: 'down' })])
   })
 })

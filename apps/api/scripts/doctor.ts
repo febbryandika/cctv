@@ -1,7 +1,11 @@
-import { type CameraConfig, cameraConfigs, maskRtsp } from '../src/camera'
+import { type CameraConfig, maskRtsp } from '../src/camera'
+import { loadEnabledCameras } from '../src/camera-store'
+import { sql } from '../src/db'
+import { assertKey } from '../src/secrets'
+import { defaultDeleteAfter, durationSeconds } from '../src/settings'
 
 // Setup-time pre-flight (docs/ARCHITECTURE.md#measurement). Probes both RTSP
-// URLs of every configured camera with ffprobe, measures the real bitrate with ffmpeg, then makes the three
+// URLs of every enabled camera in the database with ffprobe, measures the real bitrate with ffmpeg, then makes the three
 // calls that decide whether a deployment can work at all: an H.265 main stream
 // will not play back in most browsers, a sub-stream that is not H.264 means live
 // view needs transcoding this project deliberately does not do, and a bitrate
@@ -22,7 +26,6 @@ const PROBE_SECONDS = 10
 const PROBE_TIMEOUT_MS = 45_000
 
 const REPO_ROOT = new URL('../../../', import.meta.url)
-const MEDIAMTX_YML = new URL('mediamtx.yml', REPO_ROOT)
 // The trailing slash is load-bearing: without it, resolving a camera's
 // subdirectory against this URL replaces the last segment instead of descending
 // into it, and the scan silently reads the wrong directory.
@@ -31,22 +34,22 @@ const RECORDINGS_DIR = new URL(
   REPO_ROOT,
 )
 
-// Unset and empty collapse into one failure, exactly as
-// scripts/render-mediamtx.ts does: probing an empty URL fails in a way that
-// looks like a broken camera rather than a missing setting.
-const { cameras: configured, missing, errors } = cameraConfigs()
-
-if (errors.length > 0) {
-  console.error(`doctor: ${errors.join('\n        ')}`)
+// Cameras come from the database, where the web app stores them encrypted -
+// so this needs DATABASE_URL and CAMERA_ENCRYPTION_KEY from the same .env the
+// API reads. Read once, then the pool is closed: nothing below touches Postgres.
+let configured: CameraConfig[]
+try {
+  await assertKey()
+  configured = await loadEnabledCameras()
+} catch (error) {
+  console.error(`doctor: ${error instanceof Error ? error.message : String(error)}`)
   process.exit(1)
+} finally {
+  await sql.end()
 }
 
-if (missing.length > 0) {
-  console.error(
-    `doctor: missing or empty in .env — ${missing.join(', ')}\n` +
-      'Run `cp .env.example .env` at the repo root and fill them in. It explains\n' +
-      'how to ask the camera for its own stream URLs over ONVIF.',
-  )
+if (configured.length === 0) {
+  console.error('doctor: no enabled cameras - add one in the web app under Settings.')
   process.exit(1)
 }
 
@@ -57,7 +60,7 @@ for (const binary of ['ffprobe', 'ffmpeg']) {
   }
 }
 
-// Shared with render:mediamtx and seed so there is one implementation to
+// Shared with the API's Settings list so there is one implementation to
 // audit. It redacts a password in userinfo AND md5(password) in the path: this
 // script prints a URL every time it runs, and which of the two shapes a given
 // camera uses is not something the operator should have to think about
@@ -81,23 +84,10 @@ async function run(binary: string, args: string[], timeoutMs: number): Promise<C
   return { code: await proc.exited, stdout, stderr }
 }
 
-// `${n}m`, `${n}h`, `${n}s` as MediaMTX writes them. Reads the FIRST match,
-// which is the pathDefaults value - a per-camera override renders later in the
-// file and is reported separately, because a fleet on mixed retention has no
-// single number for this check to use.
-function configSeconds(yml: string, key: string, fallback: number): number {
-  const match = new RegExp(`^\\s*${key}:\\s*(\\d+)([smh])`, 'm').exec(yml)
-  if (!match) return fallback
-
-  const value = Number(match[1])
-  const unit = match[2]
-  return unit === 'h' ? value * 3600 : unit === 'm' ? value * 60 : value
-}
-
 type Stream = { codec: string; width: number; height: number; fps: number; bitrateBps: number }
 
 async function probe(url: string): Promise<Stream | null> {
-  // -rtsp_transport tcp is mandatory, not a preference: mediamtx.template.yml
+  // -rtsp_transport tcp is mandatory, not a preference: mediamtx.yml
   // sets `rtspTransports: [tcp]`, so a UDP probe simply never negotiates.
   const fields = 'codec_name,width,height,avg_frame_rate'
   const info = await run(
@@ -255,7 +245,7 @@ for (const camera of configured) {
     `${camera.slug} main codec`,
     mainStream === null ? 'FAIL' : mainStream.codec === 'hevc' ? 'warn' : 'ok',
     mainStream === null
-      ? `main stream unreachable — check CAMERA_${camera.slug.toUpperCase()}_RTSP_MAIN, then re-run render:mediamtx`
+      ? `main stream unreachable — check its Main URL in Settings`
       : mainStream.codec === 'hevc'
         ? 'H.265 needs a hardware decoder — plays in Chrome/Safari on this Mac, not everywhere'
         : `${mainStream.codec} plays in every target browser`,
@@ -265,7 +255,7 @@ for (const camera of configured) {
     `${camera.slug} sub codec`,
     subStream !== null && subStream.codec === 'h264',
     subStream === null
-      ? `sub-stream unreachable — live view has nothing to read (check CAMERA_${camera.slug.toUpperCase()}_RTSP_SUB)`
+      ? `sub-stream unreachable — live view has nothing to read (check its Sub URL in Settings)`
       : subStream.codec === 'h264'
         ? 'h264, so live view needs no transcode'
         : `${subStream.codec} would need transcoding, which this project does not do`,
@@ -281,8 +271,9 @@ console.log('\ndoctor: checks')
 // before projecting daysRemaining.
 //
 // Main streams only: the sub-streams are `record: no` and cost nothing on disk.
-const yml = (await Bun.file(MEDIAMTX_YML).exists()) ? await Bun.file(MEDIAMTX_YML).text() : ''
-const retentionDays = configSeconds(yml, 'recordDeleteAfter', 168 * 3600) / 86_400
+// RECORD_DELETE_AFTER from .env, which the API applies to every camera without
+// its own retention - those are reported separately below.
+const retentionDays = durationSeconds(defaultDeleteAfter()) / 86_400
 const free = await freeBytes(RECORDINGS_DIR)
 const bytesPerDay = mainStreams.reduce(
   (total, stream) => total + ((stream?.bitrateBps ?? 0) / 8) * 86_400,

@@ -34,10 +34,14 @@ no recorder, because it costs you the chance to fix the camera.
      │                     │═══════ WebRTC media, browser ↔ MediaMTX ══════►│
      │                     ▼                         ▼
      │           ./recordings/<slug>/          Neon Postgres
-     │           fMP4, 10-min segments        auth · stream_events
-     │        the source of truth for          · daily_coverage
-     │            what was recorded         (never video, never paths)
+     │           fMP4, 10-min segments        auth · cameras (URLs
+     │        the source of truth for          encrypted) · stream_events
+     │            what was recorded            · daily_coverage, never video
 ```
+
+Cameras are added in the web app and stored in Postgres; the API pushes each
+one to MediaMTX over the control API, so the recorder's configuration file
+holds no camera and no secret.
 
 Only signalling crosses the API; the media itself flows browser ↔ MediaMTX over
 ICE. MediaMTX binds to `127.0.0.1` on every port, so the authenticated API is
@@ -126,7 +130,8 @@ wants on a live camera, and WebRTC covers every browser this targets.
 Each camera is two MediaMTX paths, named after its slug: `yard` — high
 resolution, recorded continuously, `sourceOnDemand: no` — and `yard_sub` — low
 bitrate, H.264, pulled only while someone is watching, never recorded. Seven
-cameras is fourteen paths, all generated from one list in `.env`.
+cameras is fourteen paths, all pushed to MediaMTX by the API from the cameras
+added in Settings.
 
 Live view reads `yard_sub`, so watching costs almost nothing and **a viewer can
 never disturb the recording** ([the two
@@ -324,57 +329,67 @@ decided yet would be guessing, and the guess would rot.
 
 ```bash
 git clone <repo> && cd cctv
-cp .env.example .env                 # camera list, stream URLs, DATABASE_URL
+cp .env.example .env                 # DATABASE_URL, secrets, RECORDING_ENABLED
+openssl rand -base64 32              # paste into CAMERA_ENCRYPTION_KEY in .env
 mkdir -p recordings                  # bind-mount target, owned by you not root
-(cd apps/api && bun run render:mediamtx)   # .env → mediamtx.yml (generated)
-docker compose up -d                 # MediaMTX + fake camera + postgres
+docker compose up -d                 # MediaMTX + postgres
 cd apps/api  && bun install && bun run db:migrate && bun run db:seed && bun dev
 cd apps/web  && pnpm install && pnpm dev
 ```
 
-`mediamtx.yml` is **generated** from the tracked `mediamtx.template.yml` and is
-not itself tracked: a stream URL carries the camera's credentials, either as a
-password in userinfo or as `md5(password)` in the path, so committing the config
-would commit them ([why](docs/ARCHITECTURE.md#the-trust-boundary)). If the file
-is missing, `docker compose up` fails rather than starting MediaMTX on its
-defaults — which would quietly mean HLS on, RTMP on, and nothing recorded.
+Then sign in and add cameras under **Settings → Cameras**.
 
-**The camera list lives in `.env` and nowhere else.** `CAMERAS` is an ordered
-list of slugs, and each one gets three variables:
+**Cameras are configured from the web app, not from a file.** Each one is a
+name, a slug, and the two RTSP URLs the camera reports. They are stored in
+Postgres with both URLs encrypted (AES-256-GCM, key in `CAMERA_ENCRYPTION_KEY`),
+and the API pushes them to MediaMTX through its control API the moment you
+save — no render step, no restart. A stream URL carries the camera's password,
+so after saving it is only ever shown masked; editing a camera and leaving a URL
+empty keeps the stored one. Keep the key with your backups: without it the
+stored URLs cannot be read. Settings then marks those cameras, the API stops
+pushing them, and editing one lets you enter its URLs again — a camera's
+history survives, because it is keyed by slug.
 
-```bash
-CAMERAS=yard,cam2,cam3,cam4,cam5,cam6,cam7
-CAMERA_YARD_NAME=Yard
-CAMERA_YARD_RTSP_MAIN=rtsp://admin:pw@192.168.1.50:554/V_ENC_000   # recorded
-CAMERA_YARD_RTSP_SUB=rtsp://localhost:8554/yard                     # live view
-```
+MediaMTX keeps cameras added this way in memory only. The API re-pushes every
+camera when it starts, and the poller re-pushes them whenever a camera's path
+goes missing — so `docker compose restart mediamtx` heals itself within a poll
+or two, and the outage is not written down as the cameras failing.
+`mediamtx.yml` is therefore static and tracked: it configures no cameras and
+holds no secret.
 
-A slug is a MediaMTX path name, a directory under `recordings/`, and half of
-those variable names, so it is lowercase letters and digits only — no dash
-(illegal in an environment variable name) and no underscore (MediaMTX splits
-`MTX_PATHS_*` on `_`, and `<slug>_sub` is already the live-view path). Choose
-them once: renaming one later means moving its recordings directory and
-rewriting `stream_events` and `daily_coverage` by hand, because both foreign
-keys are `ON DELETE CASCADE`, not `ON UPDATE`. The label in
-`CAMERA_<SLUG>_NAME` is the part that *is* cheap to change.
+A slug is a MediaMTX path name and a directory under `recordings/`, so it is
+lowercase letters and digits only, starting with a letter — no underscore,
+because `<slug>_sub` is already the live-view path. It cannot be changed once
+the camera exists: renaming would mean moving its recordings directory and
+rewriting `stream_events` and `daily_coverage` by hand. The name is the part
+that *is* cheap to change. Deleting a camera deletes its up/down history and
+daily coverage with it, so Settings asks first and offers Disable, which keeps
+everything and only stops the camera being pulled.
 
-`CAMERA_<SLUG>_RTSP_MAIN=publisher` declares a camera with no hardware yet: the
-matching `fakecam` service publishes the test fixture into it. That is how a
-fresh clone gets seven working cameras with no camera.
+Paste the URLs the camera reports rather than deriving them from an IP and a
+password. Two cameras of the same family used different shapes —
+`rtsp://<ip>:5543/<md5(onvif_password)>/live/channel0` and
+`rtsp://<user>:<pass>@<ip>:554/V_ENC_000` — and guessing wrong gives a camera
+that saves cleanly and never connects. Enable ONVIF in the vendor app, then ask
+it with `GetStreamUri` (ONVIF Device Manager, `onvif-cli` or
+`python-onvif-zeep` all do this).
 
-After any change, re-render **and restart** — MediaMTX reads the file at
-startup, so a render on its own changes nothing:
+### Recording is off by default
 
-```bash
-(cd apps/api && bun run render:mediamtx) && docker compose restart mediamtx
-```
+`RECORDING_ENABLED` in `.env` decides whether this machine writes footage at
+all, and `.env.example` ships `false`: a laptop that only needs live view should
+not fill its disk because a variable was forgotten. Live view, camera status and
+the up/down history work either way; Recordings and Health say *Recording is
+off on this server* while it is, and the nightly coverage snapshot does not run,
+so `daily_coverage` never records a day of zeroes for footage nobody asked for.
+Set it to `true` on the machine that is meant to record, and restart the API.
 
-`RECORD_DELETE_AFTER` sets retention, and `CAMERA_<SLUG>_RECORD_DELETE_AFTER`
-overrides it for one camera. The override exists because retention is a
-`pathDefaults` value: without it, dropping the fleet to `12h` to keep seven fake
-cameras off a laptop disk would also reap the archive of a real camera, within
-minutes of the restart. It is also how a till camera keeps three weeks while a
-stockroom keeps one.
+`RECORD_DELETE_AFTER` sets retention for every camera, and a camera can carry
+its own in Settings. The override exists because one fleet-wide value applies to
+every camera, including one that already has an archive on disk: dropping it to
+`12h` to keep a test feed off a laptop disk would otherwise also reap a real
+camera's archive within minutes. It is also how a till camera keeps three weeks
+while a stockroom keeps one.
 
 Retention is by **age only** — there is no global size cap and nothing evicts
 under disk pressure, so `RECORD_DELETE_AFTER` × the number of cameras has to fit
@@ -383,12 +398,22 @@ datasheet: if the real bitrate runs high the disk fills and *every* camera stops
 recording at once, and `daysRemaining` will have been counting down to it with
 nothing acting on the warning.
 
-If a camera is real, turn its fake off so it is not retrying into a refusal for
-the life of the stack — a path that pulls cannot also accept a publisher:
+### Without a camera
 
 ```bash
-docker compose up -d --scale fakecam=0     # yard is real hardware
+(cd apps/api && bun run db:seed -- --demo-camera)   # adds `yard`, source Publisher
+docker compose --profile fake up -d                  # ffmpeg loops a fixture into it
 ```
+
+A *Publisher* camera accepts a stream pushed into its path instead of pulling
+one, and the opt-in `fakecam` service pushes the test fixture into `yard`. Its
+sub-stream relays MediaMTX's own copy, so live view works with no second
+publisher and no transcode. `docker compose stop fakecam` makes a real recording
+gap on demand, which is how the timeline is tested without unplugging anything.
+
+What to set on the camera itself — resolution, framerate, a capped bitrate —
+decides everything about storage, and is covered in [Recording settings, and
+what they cost](#recording-settings-and-what-they-cost).
 
 Ports are published to `127.0.0.1` only ([the trust
 boundary](docs/ARCHITECTURE.md#the-trust-boundary)). Postgres is on **5439**, not
@@ -415,8 +440,8 @@ one operator account and `seed` is the only thing that can create it, so
 `seed` is idempotent; re-running it changes nothing.
 
 Four checks say the media layer is actually working, not merely running. They
-use `yard` as the example; every camera in `CAMERAS` has the same two paths and
-answers the same way:
+use `yard` as the example (the demo camera above, with recording on); every
+camera has the same two paths and answers the same way:
 
 ```bash
 # 1 — the stream plays
@@ -467,9 +492,11 @@ cd apps/web && pnpm exec playwright test
 CI runs the unit suite under both `TZ=UTC` and `TZ=Asia/Jakarta`, because a
 timezone bug that only appears in one zone is exactly the bug that matters here.
 
-The browser suite needs the whole stack up — Compose, a migrated and seeded
-database, and `bun dev` running the API — because it plays real footage off real
-disk. It runs one worker at a time on purpose: `e2e/signed-in/gap.spec.ts` stops
+The browser suite needs the whole stack up — `docker compose --profile fake up
+-d`, a database seeded with `bun run db:seed -- --demo-camera`, and `bun dev`
+running the API with `RECORDING_ENABLED=true` — because it plays real footage
+off real disk. The specs that click the timeline need about seven minutes of
+`yard` footage first: one pixel of the day bar is ~138 seconds. It runs one worker at a time on purpose: `e2e/signed-in/gap.spec.ts` stops
 the fake camera to create a genuine recording gap, and while it is stopped there
 is nothing for the other specs to watch. That spec also **refuses to run** if
 `yard` is pulled from a real camera rather than published by `fakecam` — it

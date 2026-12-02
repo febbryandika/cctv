@@ -1,4 +1,5 @@
-# MediaMTX + Postgres + a fake camera (docs/ARCHITECTURE.md#the-media-pipeline).
+# MediaMTX + Postgres + an optional fake camera
+# (docs/ARCHITECTURE.md#the-media-pipeline).
 #
 # Development cannot depend on a physical camera being powered on, and CI
 # certainly cannot. `docker compose stop fakecam` produces a real recording
@@ -10,41 +11,23 @@
 # reach. Ports are published explicitly instead, each one to 127.0.0.1 so the
 # loopback guarantee (docs/ARCHITECTURE.md#the-trust-boundary) is preserved
 # rather than merely relocated.
-
-# Everything the seven fake cameras share. Only the destination path differs.
-x-fakecam: &fakecam
-  image: linuxserver/ffmpeg:latest
-  restart: unless-stopped
-  depends_on: [mediamtx]
-  volumes: [./apps/api/fixtures:/fixtures]
+#
+# Images are pinned to exact versions. `latest` meant a `docker compose pull`
+# could change the recorder underneath a config verified against another one.
 
 services:
   mediamtx:
-    image: bluenviron/mediamtx:latest
+    image: bluenviron/mediamtx:1.21.4
     restart: unless-stopped
-    # mediamtx.yml is GENERATED and gitignored (it embeds a password hash), so
-    # on a fresh clone it does not exist and Compose would helpfully create a
-    # DIRECTORY at that path — MediaMTX would then find no config and start on
-    # its defaults: HLS on, RTMP on, nothing recorded, nothing bound to
-    # loopback. Two guards, because neither is sufficient alone:
+    # mediamtx.yml is static and tracked; it configures no cameras. Cameras are
+    # stored in Postgres and pushed by the API through the control API, so
+    # adding one is a form in the web app, not an edit here
+    # (apps/api/src/mediamtx/sync.ts).
     #
-    #   create_host_path: false  stops Compose creating the directory, so `up`
-    #     fails on the mount. Documented, but ignored by some backends
-    #     (docker/compose#13602), so it is the nice failure, not the guarantee.
-    #
-    #   command: ['/mediamtx.yml']  names the config explicitly. MediaMTX
-    #     tolerates a missing config only when no path is given; an explicit
-    #     path that cannot be read is fatal. That is the guarantee.
-    #
-    # Render it first:  cd apps/api && bun run render:mediamtx
+    # Named explicitly: MediaMTX tolerates a missing config only when no path
+    # is given, and an explicit path it cannot read is fatal rather than a
+    # silent start on its defaults (HLS and RTMP on, nothing on loopback).
     command: ['/mediamtx.yml']
-    # No MTX_PATHS_* overrides. Each path's source comes from the rendered
-    # config and nowhere else: CAMERA_<SLUG>_RTSP_MAIN in .env is either a
-    # camera URL, which MediaMTX pulls, or the word `publisher`, which lets the
-    # matching fakecam below publish into it. An override here would have
-    # silently won over a real camera URL somebody had just rendered, and it
-    # could never address a `_sub` path anyway — MediaMTX splits MTX_PATHS_*
-    # names on `_`.
     ports:
       - '127.0.0.1:8554:8554/tcp' # RTSP  — TCP only, see rtspTransports
       - '127.0.0.1:8889:8889/tcp' # WebRTC/WHEP signalling
@@ -52,12 +35,7 @@ services:
       - '127.0.0.1:9997:9997/tcp' # control API
       - '127.0.0.1:9996:9996/tcp' # playback API
     volumes:
-      - type: bind
-        source: ./mediamtx.yml
-        target: /mediamtx.yml
-        read_only: true
-        bind:
-          create_host_path: false
+      - ./mediamtx.yml:/mediamtx.yml:ro
       - ./recordings:/recordings
 
   # Same engine and major version Neon runs, so migrations behave identically.
@@ -92,66 +70,30 @@ services:
       timeout: 3s
       retries: 10
 
+  # A test feed for a camera with no hardware: ffmpeg loops a fixture into the
+  # `yard` path. Off unless asked for:
+  #
+  #     docker compose --profile fake up -d
+  #
+  # It only has somewhere to publish once a camera with slug `yard` and source
+  # Publisher exists - add one in Settings, or `bun run db:seed -- --demo-camera`
+  # - because MediaMTX refuses a publisher on a path nobody configured. Until
+  # then ffmpeg exits and Compose restarts it.
+  #
   # The fixture must already be H.264 so `-c copy` works — no transcode,
-  # negligible CPU, and the stream behaves like a real camera.
-  #
-  # Publishes to `mediamtx` by service name, not 127.0.0.1: without host
-  # networking each container has its own loopback. `-rtsp_transport tcp`
-  # because the server is TCP-only (ffmpeg's RTSP muxer defaults to UDP).
-  #
-  # One service per camera in CAMERAS, and the two lists must stay in step: the
-  # rendered `paths:` map is exhaustive, so a fakecam aimed at a slug nobody
-  # configured is refused and retries forever.
-  #
-  # A path configured to PULL from a real camera cannot also accept a publisher.
-  # When a camera is real, turn its fake off rather than letting it retry into a
-  # refusal for the life of the stack:
-  #
-  #     docker compose up -d --scale fakecam=0
-  #
-  # All seven share the one fixture. `-c copy` means seven of these cost no
-  # transcode and about 413 kbps each.
+  # negligible CPU, and the stream behaves like a real camera. Publishes to
+  # `mediamtx` by service name, not 127.0.0.1: without host networking each
+  # container has its own loopback. `-rtsp_transport tcp` because the server is
+  # TCP-only (ffmpeg's RTSP muxer defaults to UDP).
   fakecam:
-    <<: *fakecam
+    image: linuxserver/ffmpeg:9.0.2
+    profiles: [fake]
+    restart: unless-stopped
+    depends_on: [mediamtx]
+    volumes: [./apps/api/fixtures:/fixtures]
     command: >
       -re -stream_loop -1 -i /fixtures/yard-loop.mp4
       -c copy -f rtsp -rtsp_transport tcp rtsp://mediamtx:8554/yard
-
-  fakecam2:
-    <<: *fakecam
-    command: >
-      -re -stream_loop -1 -i /fixtures/yard-loop.mp4
-      -c copy -f rtsp -rtsp_transport tcp rtsp://mediamtx:8554/cam2
-
-  fakecam3:
-    <<: *fakecam
-    command: >
-      -re -stream_loop -1 -i /fixtures/yard-loop.mp4
-      -c copy -f rtsp -rtsp_transport tcp rtsp://mediamtx:8554/cam3
-
-  fakecam4:
-    <<: *fakecam
-    command: >
-      -re -stream_loop -1 -i /fixtures/yard-loop.mp4
-      -c copy -f rtsp -rtsp_transport tcp rtsp://mediamtx:8554/cam4
-
-  fakecam5:
-    <<: *fakecam
-    command: >
-      -re -stream_loop -1 -i /fixtures/yard-loop.mp4
-      -c copy -f rtsp -rtsp_transport tcp rtsp://mediamtx:8554/cam5
-
-  fakecam6:
-    <<: *fakecam
-    command: >
-      -re -stream_loop -1 -i /fixtures/yard-loop.mp4
-      -c copy -f rtsp -rtsp_transport tcp rtsp://mediamtx:8554/cam6
-
-  fakecam7:
-    <<: *fakecam
-    command: >
-      -re -stream_loop -1 -i /fixtures/yard-loop.mp4
-      -c copy -f rtsp -rtsp_transport tcp rtsp://mediamtx:8554/cam7
 
 volumes:
   pgdata:

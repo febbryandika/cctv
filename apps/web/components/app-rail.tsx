@@ -122,7 +122,17 @@ export function AppRail() {
           <span className="text-muted-foreground text-[11px] font-semibold tracking-[0.08em] uppercase">
             Cameras
           </span>
-          {cameras.data ? <StatusPill online={online} /> : null}
+          <span className="flex items-center gap-1.5">
+            {cameras.data?.recording === false ? (
+              <span
+                className="text-muted-foreground rounded-full border px-1.5 py-px text-[10px] font-semibold tracking-[0.06em] uppercase"
+                title="RECORDING_ENABLED is off on the server - live view only"
+              >
+                REC off
+              </span>
+            ) : null}
+            {cameras.data ? <StatusPill online={online} /> : null}
+          </span>
         </div>
         <dl className="text-muted-foreground mt-2.5 flex flex-col gap-[7px] text-xs">
           <RailStat

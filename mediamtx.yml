@@ -5,11 +5,15 @@
 # windows by wall-clock time. The application code owns only authentication,
 # timeline arithmetic, and honesty about what was actually recorded.
 
-# This is the TRACKED source. `cd apps/api && bun run render:mediamtx` renders
-# it to mediamtx.yml, filling in CAMERA_RTSP_MAIN and CAMERA_RTSP_SUB from
-# .env. The rendered file is gitignored because a stream URL is a credential:
-# it carries either a password in userinfo or md5(password) in the path
-# (docs/ARCHITECTURE.md#the-trust-boundary).
+# This file is STATIC and tracked. It configures no cameras and holds no secret:
+# cameras are added from the web, stored (encrypted) in Postgres, and pushed to
+# MediaMTX at runtime through its control API by apps/api/src/mediamtx/sync.ts.
+# MediaMTX keeps those paths in memory only; the API re-pushes them at boot and
+# whenever the poller sees one missing, so a `docker compose restart mediamtx`
+# heals itself within a poll or two.
+#
+# The sync owns EVERY path. A path added here by hand is one no camera in the
+# database wants, and the sync deletes it.
 
 logLevel: info
 
@@ -32,7 +36,7 @@ playback: yes
 
 # Every protocol this project does not use is turned off, not just left unbound.
 # A MediaMTX at its defaults also serves RTMP on :1935, SRT on :8890 and MoQ on
-# :8892-8893 — each a complete, unauthenticated way to read `yard`. `hls: no`
+# :8892-8893 — each a complete, unauthenticated way to read any camera. `hls: no`
 # was already specified for a different reason
 # (docs/ARCHITECTURE.md#what-this-deliberately-does-not-do); the rest follow the
 # same logic.
@@ -91,6 +95,11 @@ authInternalUsers:
       - action: pprof
 
 pathDefaults:
+  # OFF unless the API says otherwise. The API sets `record` on every camera's
+  # main path from RECORDING_ENABLED in .env, so this default only decides what
+  # happens to a path nobody configured - and that should write nothing.
+  record: no
+  recordPath: ./recordings/%path/%Y-%m-%d_%H-%M-%S-%f
   recordFormat: fmp4
   recordPartDuration: 1s
   # NOT the 1h default. MediaMTX's reported timespan durations can disagree with
@@ -98,36 +107,9 @@ pathDefaults:
   # (docs/ARCHITECTURE.md#timeline-gaps-and-coverage, item 4).
   recordSegmentDuration: 10m
   # Time-based, per path, and there is no global size cap: MediaMTX deletes by
-  # age, never under disk pressure. With N cameras on one disk this number is
-  # multiplied by N, so it is a variable rather than a literal — and it is set
-  # from a measured bytesPerHour off /health, never from a datasheet
-  # (docs/ARCHITECTURE.md#observability).
-  recordDeleteAfter: ${RECORD_DELETE_AFTER}
+  # age, never under disk pressure. The API overrides this on every camera with
+  # RECORD_DELETE_AFTER from .env, or the camera's own retention set in the web
+  # app, so this value is only a fallback.
+  recordDeleteAfter: 168h
 
-# Two paths per camera, GENERATED — the block below is emitted by renderPaths()
-# in apps/api/src/camera.ts from CAMERAS and the CAMERA_<SLUG>_RTSP_* variables
-# in .env. Adding a camera is an .env edit and a re-render, never an edit here.
-#
-#   <slug>       main stream: high resolution, recorded continuously, never
-#                watched directly, sourceOnDemand: no — so a viewer can never
-#                disturb the recording.
-#   <slug>_sub   sub-stream: low bitrate, H.264, sourceOnDemand: yes — pulled
-#                only while a browser is connected. Live view reads this, so
-#                watching costs almost nothing.
-#
-# The sources are rendered in rather than overridden by MTX_PATHS_* variables,
-# and that is not a style choice: MediaMTX splits path names on `_`, so
-# MTX_PATHS_YARD_SUB_SOURCE is read as path `yard` key `sub_source` and silently
-# dropped. Verified against v1.20.1 — an equivalent `yardsub` path takes the
-# override and `yard_sub` does not, and neither `__` nor lowercase escapes it.
-# Rendering every source from one place removes that trap from the operator's
-# path entirely, and leaves .env as the only thing that decides where a camera
-# points.
-#
-# A camera with no hardware yet is declared by setting its CAMERA_<SLUG>_RTSP_MAIN
-# to `publisher`, which lets the matching fakecam service publish to it. Point
-# its CAMERA_<SLUG>_RTSP_SUB at rtsp://localhost:8554/<slug> and MediaMTX relays
-# its own main path on demand: live view then has something to show with no
-# camera, no second ffmpeg and no transcode.
-paths:
-${CAMERA_PATHS}
+# No `paths:` - see the top of this file.
