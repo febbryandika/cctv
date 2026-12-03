@@ -64,6 +64,11 @@ const pathSchema = z.object({
   tracks: z.array(z.string()),
   // id is "" when nothing is publishing; MediaMTX can also send null here.
   source: z.object({ type: z.string(), id: z.string() }).nullable(),
+  // Bytes received from the source since the path started; the poller turns two
+  // readings into a bitrate to catch a camera sending audio but no video
+  // (./poller.ts). Optional, never defaulted: absent is "no reading", and a 0
+  // would read as a dead camera.
+  inboundBytes: z.number().nonnegative().optional(),
 })
 
 const pathListSchema = z.object({

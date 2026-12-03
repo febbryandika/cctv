@@ -120,6 +120,19 @@ describe('listPaths', () => {
     ])
   })
 
+  // The poller turns consecutive readings into a bitrate (no-video detection).
+  // Absent - as in the older capture above - must stay absent, never 0: a 0
+  // would read as "no bytes arrived" and flag a healthy camera.
+  it('keeps inboundBytes when MediaMTX sends it, and leaves it absent when not', async () => {
+    const [yard, sub] = PATH_LIST.items
+    fetchMock.mockResolvedValue(ok({ ...PATH_LIST, items: [{ ...yard, inboundBytes: 1234 }, sub] }))
+
+    const [withBytes, without] = await listPaths()
+
+    expect(withBytes?.inboundBytes).toBe(1234)
+    expect(without).not.toHaveProperty('inboundBytes')
+  })
+
   // The literal is the point: a `new Date(...).getTime()` expectation would be
   // computed the same wrong way as the code and pass in every timezone. This
   // number is fixed, and CI runs this file under both UTC and Asia/Jakarta.

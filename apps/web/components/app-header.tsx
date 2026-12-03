@@ -24,6 +24,14 @@ const LIVE: PageCopy = {
     'Sub-second WebRTC off the sub-stream, so watching never disturbs the recording. Status polls every 10 seconds.',
 }
 
+// LIVE_SOURCE=main on the API (routes/live.ts). Until GET /cameras answers the
+// page shows the default's copy, which is the sub-stream's.
+const LIVE_MAIN: PageCopy = {
+  title: 'Live',
+  kicker:
+    'Sub-second WebRTC off the main stream, at full resolution: the same stream that is recorded. Status polls every 10 seconds.',
+}
+
 const PAGES: Record<string, PageCopy> = {
   '/': LIVE,
   '/recordings': {
@@ -48,7 +56,8 @@ export function AppHeader() {
   // Nested routes fall back to their section, and anything unrecognised to
   // Live — the app has four screens and no dynamic segments, so this is a
   // guard rather than a case that happens.
-  const page = PAGES[pathname] ?? PAGES[`/${pathname.split('/')[1]}`] ?? LIVE
+  const found = PAGES[pathname] ?? PAGES[`/${pathname.split('/')[1]}`] ?? LIVE
+  const page = found === LIVE && cameras.data?.liveSource === 'main' ? LIVE_MAIN : found
 
   return (
     <>

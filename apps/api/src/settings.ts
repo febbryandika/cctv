@@ -26,6 +26,15 @@ export function recordingEnabled(env: Env = process.env): boolean {
 }
 
 /**
+ * Which stream live view watches: the sub-stream unless LIVE_SOURCE is exactly
+ * `main` (routes/live.ts explains the trade). The web app reads it from
+ * GET /cameras so the Live page describes the stream it is actually showing.
+ */
+export function liveSource(env: Env = process.env): 'main' | 'sub' {
+  return env.LIVE_SOURCE === 'main' ? 'main' : 'sub'
+}
+
+/**
  * The fleet-wide retention, applied to every camera that has no override.
  *
  * Deletion is by age only - MediaMTX has no size cap and nothing evicts under

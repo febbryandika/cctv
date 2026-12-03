@@ -7,17 +7,25 @@ import { cameraConfigOf, listCameraSettings, loadCamera, toStored } from '../cam
 import { db } from '../db'
 import { cameras } from '../db/schema'
 import { listPaths, MediaMtxError, type MediaMtxPath } from '../mediamtx/client'
-import { invalidateCameras } from '../mediamtx/poller'
+import { invalidateCameras, noVideoSlugs } from '../mediamtx/poller'
 import { applyCamera, currentOptions, removeCamera } from '../mediamtx/sync'
 import { requireSession, type SessionEnv } from '../middleware/session'
-import { defaultDeleteAfter, recordingEnabled } from '../settings'
+import { defaultDeleteAfter, liveSource, recordingEnabled } from '../settings'
 
 export type CameraRow = { slug: string; name: string; enabled: boolean }
 
 // Pure: rows plus paths in, response out. `paths === null` means the control
 // API could not be asked at all — which is the case that has to keep working,
 // and this signature is what makes it testable with no network and no mocking.
-export function joinStatus(rows: CameraRow[], paths: MediaMtxPath[] | null) {
+//
+// `noVideo` is the poller's verdict (mediamtx/poller.ts): cameras whose main
+// path is ready on audio alone. Passed in rather than read here, to keep this
+// function pure.
+export function joinStatus(
+  rows: CameraRow[],
+  paths: MediaMtxPath[] | null,
+  noVideo: ReadonlySet<string> = new Set(),
+) {
   const byName = new Map((paths ?? []).map((path) => [path.name, path]))
 
   return {
@@ -40,8 +48,9 @@ export function joinStatus(rows: CameraRow[], paths: MediaMtxPath[] | null) {
       // `ready`, never `online`. MediaMTX reports online:true for an idle
       // on-demand path — yard_sub sits at online:true with a zero-value
       // onlineTime while nothing is connected — so `online` would report a
-      // camera that has been down for hours as live.
-      const online = path?.ready ?? false
+      // camera that has been down for hours as live. And ready on audio alone
+      // is not online either.
+      const online = (path?.ready ?? false) && !noVideo.has(row.slug)
 
       return {
         slug: row.slug,
@@ -150,9 +159,14 @@ export const camerasRoute = new Hono<SessionEnv>()
       return null
     })
 
-    // `recording` rides on the one endpoint every screen already polls, so the
-    // "Recording is off" banner costs no extra request.
-    return c.json({ ...joinStatus(rows, paths), recording: recordingEnabled() })
+    // `recording` and `liveSource` ride on the one endpoint every screen already
+    // polls, so the "Recording is off" banner and the Live page's description
+    // of its stream cost no extra request.
+    return c.json({
+      ...joinStatus(rows, paths, noVideoSlugs()),
+      recording: recordingEnabled(),
+      liveSource: liveSource(),
+    })
   })
 
   // The Settings list. URLs are decrypted only to be masked; the browser never
