@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest'
-import { defaultDeleteAfter, durationSeconds, recordingEnabled } from './settings'
+import { defaultDeleteAfter, durationSeconds, liveSource, recordingEnabled } from './settings'
+
+describe('liveSource', () => {
+  it('is the sub-stream unless LIVE_SOURCE is exactly main', () => {
+    expect(liveSource({})).toBe('sub')
+    expect(liveSource({ LIVE_SOURCE: 'sub' })).toBe('sub')
+    expect(liveSource({ LIVE_SOURCE: 'Main' })).toBe('sub')
+    expect(liveSource({ LIVE_SOURCE: 'main' })).toBe('main')
+  })
+})
 
 describe('recordingEnabled', () => {
   it('is off when RECORDING_ENABLED is unset', () => {

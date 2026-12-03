@@ -117,7 +117,15 @@ saved from the web as if MediaMTX had refused it.
 | `<slug>_sub` | sub, low bitrate H.264 | never | only while someone watches |
 
 The main path is pulled around the clock even when recording is off: its
-`ready` is the camera's online status.
+`ready` is the camera's online status — but not on its own. Some Bardi firmware
+(the `/Streaming/Channels/…` family) stops sending **video** on the main session
+when its sub session is torn down, while the audio keeps the path `ready`. So
+the poller also reads each main path's `inboundBytes` every tick, and a camera
+under 100 kbps for three polls (audio alone is ~65 kbps; the lowest stream with
+video measured ~160 kbps) is recorded `down` with detail `no video (<n> kbps)`
+and reported offline by `GET /cameras`. It is detection only: an automatic
+reconnect was tried and removed, because replacing the path left those
+cameras refusing every new session.
 
 A slug is constrained to `[a-z][a-z0-9]*` because it is both a MediaMTX path
 name and a directory under `RECORDINGS_DIR`, and it cannot change once the camera
@@ -144,7 +152,8 @@ writes from that same source either way.
 
 Either way the path is derived **server-side** and never sent by the browser,
 so the set of reachable paths is exactly what `livePath()` in
-`routes/live.ts` can produce.
+`routes/live.ts` can produce. `GET /cameras` carries `liveSource` (`main` or
+`sub`) so the Live page describes the stream it is actually showing.
 
 Segments are **10 minutes**, not the 1-hour default. MediaMTX's reported
 timespan durations can disagree with what is on disk, most visibly on the first

@@ -589,3 +589,168 @@ describe('invalidateCameras', () => {
     expect(inserted).toEqual([expect.objectContaining({ cameraSlug: 'gate', kind: 'down' })])
   })
 })
+
+// No-video detection. Some Bardi firmware stops sending VIDEO on the main
+// session when its sub session is torn down; audio keeps the path `ready`. The
+// bitrate is the only signal MediaMTX's path list carries: measured 2026-12-03,
+// audio alone ~65 kbps, the lowest stream with video ~160 kbps.
+const TICK = 10_000
+// Bytes that arrive in one 10s tick at a given bitrate.
+const per10s = (kbps: number) => (kbps * 1000 * 10) / 8
+const withBytes = (p: MediaMtxPath, inboundBytes: number): MediaMtxPath => ({ ...p, inboundBytes })
+
+describe('trackVideo', () => {
+  // Feeds one camera's successive byte counters through trackVideo, one tick
+  // apart, and returns the last result.
+  const run = async (counters: (number | 'not-ready' | 'missing')[]) => {
+    const { trackVideo } = await load()
+    let samples = new Map()
+    let result = trackVideo(samples, ['yard'], [], NOW)
+    counters.forEach((counter, i) => {
+      const paths =
+        counter === 'missing'
+          ? []
+          : counter === 'not-ready'
+            ? [YARD_DOWN]
+            : [withBytes(YARD_UP, counter)]
+      result = trackVideo(samples, ['yard'], paths, NOW + i * TICK)
+      samples = result.samples
+    })
+    return result
+  }
+
+  const low = (n: number) => Array.from({ length: n + 1 }, (_, i) => i * per10s(65))
+
+  it('takes the first reading as a baseline, never a verdict', async () => {
+    expect((await run([0])).noVideo.size).toBe(0)
+  })
+
+  it('flags a camera after three polls under the floor, with the bitrate', async () => {
+    expect((await run(low(3))).noVideo.get('yard')).toBe(65)
+  })
+
+  it('does not flag after only two low polls', async () => {
+    expect((await run(low(2))).noVideo.has('yard')).toBe(false)
+  })
+
+  it('clears the flag on a reading above the floor', async () => {
+    const counters = low(3)
+    counters.push(counters.at(-1)! + per10s(400))
+    expect((await run(counters)).noVideo.has('yard')).toBe(false)
+  })
+
+  // The reconnect replaces the path, and MediaMTX restarts its counter from 0.
+  // That tick is "no reading": clearing the flag there would write an `up` for
+  // a camera nobody has seen video from yet.
+  it('keeps the flag when the counter goes backwards', async () => {
+    expect((await run([...low(3), 1000])).noVideo.get('yard')).toBe(65)
+  })
+
+  it('keeps the flag through a tick where the path is missing', async () => {
+    expect((await run([...low(3), 'missing'])).noVideo.get('yard')).toBe(65)
+  })
+
+  it('drops a camera whose path is not ready - that is a plain down', async () => {
+    const result = await run([...low(3), 'not-ready'])
+    expect(result.noVideo.has('yard')).toBe(false)
+    expect(result.samples.has('yard')).toBe(false)
+  })
+
+  it('treats a path without inboundBytes as no reading', async () => {
+    const { trackVideo } = await load()
+    const first = trackVideo(new Map(), ['yard'], [YARD_UP], NOW)
+    expect(first.samples.has('yard')).toBe(false)
+    expect(first.noVideo.size).toBe(0)
+  })
+})
+
+describe('transitions with a no-video verdict', () => {
+  const KNOWN_UP = new Map([['yard', 'up' as const]])
+  const KNOWN_DOWN = new Map([['yard', 'down' as const]])
+  const NO_VIDEO = new Map([['yard', 65]])
+
+  it('writes a down that says why, for a ready path with no video', async () => {
+    const { transitions } = await load()
+    expect(transitions(KNOWN_UP, [YARD_UP], NO_VIDEO)).toEqual([
+      { slug: 'yard', kind: 'down', detail: 'no video (65 kbps)' },
+    ])
+  })
+
+  it('keeps a not-ready path a plain down', async () => {
+    const { transitions } = await load()
+    expect(transitions(KNOWN_UP, [YARD_DOWN], NO_VIDEO)).toEqual([
+      { slug: 'yard', kind: 'down', detail: null },
+    ])
+  })
+
+  it('writes no up while the video is still missing', async () => {
+    const { transitions } = await load()
+    expect(transitions(KNOWN_DOWN, [YARD_UP], NO_VIDEO)).toEqual([])
+  })
+})
+
+describe('pollOnce no-video handling', () => {
+  // Polls once per tick, with `counters` as yard's inboundBytes.
+  const pollTicks = async (counters: number[], from = 0) => {
+    const { pollOnce } = await load()
+    for (const [i, counter] of counters.entries()) {
+      vi.setSystemTime(NOW + (from + i) * TICK)
+      listPaths.mockResolvedValueOnce([withBytes(YARD_UP, counter), SUB_IDLE])
+      await pollOnce()
+    }
+  }
+  const LOW = [0, 1, 2, 3].map((i) => i * per10s(65))
+
+  it('records one down, saying why, after three low polls', async () => {
+    primeInit(['yard'], ['up'])
+
+    await pollTicks(LOW)
+
+    expect(inserted).toEqual([
+      {
+        cameraSlug: 'yard',
+        kind: 'down',
+        at: new Date(NOW + 3 * TICK),
+        detail: 'no video (65 kbps)',
+      },
+    ])
+  })
+
+  // An automatic reconnect was built and removed on 2026-12-03: replacing the
+  // main path made these cameras refuse every new session for over ten
+  // minutes. Detection must never write to MediaMTX's configuration.
+  it('never touches the MediaMTX configuration over a no-video verdict', async () => {
+    primeInit(['yard'], ['up'])
+
+    await pollTicks(Array.from({ length: 20 }, (_, i) => i * per10s(65)))
+
+    expect(reconcile).not.toHaveBeenCalled()
+  })
+
+  it('writes nothing more while the video stays gone', async () => {
+    primeInit(['yard'], ['up'])
+
+    await pollTicks([...LOW, 4 * per10s(65), 5 * per10s(65)])
+
+    expect(inserted).toHaveLength(1)
+  })
+
+  it('writes no up on a counter reset, and an up once video arrives', async () => {
+    primeInit(['yard'], ['up'])
+
+    // Low x3, then the source reconnects and its counter restarts, then video.
+    await pollTicks([...LOW, 1000, 1000 + per10s(400)])
+
+    expect(inserted.map((row) => row.kind)).toEqual(['down', 'up'])
+    expect(inserted[1]?.at).toEqual(new Date(NOW + 5 * TICK))
+  })
+
+  it('reports the verdict for GET /cameras', async () => {
+    primeInit(['yard'], ['up'])
+    const { noVideoSlugs } = await load()
+
+    expect(noVideoSlugs().has('yard')).toBe(false)
+    await pollTicks(LOW)
+    expect(noVideoSlugs().has('yard')).toBe(true)
+  })
+})

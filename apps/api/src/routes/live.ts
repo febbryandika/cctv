@@ -5,6 +5,7 @@ import { z } from 'zod'
 import { db } from '../db'
 import { cameras } from '../db/schema'
 import { requireSession, type SessionEnv } from '../middleware/session'
+import { liveSource } from '../settings'
 
 // Loopback, like the control and playback APIs
 // (docs/ARCHITECTURE.md#the-trust-boundary). The default must match
@@ -74,8 +75,7 @@ export function parseSessionId(location: string | null): string | null {
  *
  * Read per call rather than at module scope so a test can set it.
  */
-export const livePath = (slug: string) =>
-  process.env.LIVE_SOURCE === 'main' ? slug : `${slug}_sub`
+export const livePath = (slug: string) => (liveSource() === 'main' ? slug : `${slug}_sub`)
 
 // The slug indexes a MediaMTX URL, so it is constrained before it is
 // interpolated; the cameras lookup below is the real gate.

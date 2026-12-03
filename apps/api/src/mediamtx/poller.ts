@@ -141,6 +141,94 @@ async function initialise(): Promise<Map<string, Kind>> {
   return state
 }
 
+// No-video detection. `ready` is not enough: some Bardi firmware stops sending
+// VIDEO on the main RTSP session when the sub session is torn down, while the
+// audio keeps flowing and keeps the path `ready` - so the camera reads `up`, the
+// live tile decodes nothing, and a recording would be audio only. MediaMTX's
+// path list has no per-track counters, so the bitrate is the signal.
+//
+// Measured on 2026-12-03 against the reference fleet: audio alone (G.711) is
+// ~65 kbps; the lowest stream WITH video was ~160 kbps, and a 2304x1296 H.265
+// keyframe every ~3 s is ~220 kbps on its own. 100 kbps sits between the two.
+// Constants, not env vars, for the same reason POLL_INTERVAL_MS is one. The
+// cost if wrong: a camera whose main stream is legitimately under 100 kbps is
+// shown offline while it works.
+export const VIDEO_FLOOR_KBPS = 100
+// Three polls (~30 s) under the floor, so one quiet stretch is not a verdict.
+export const NO_VIDEO_POLLS = 3
+
+/** The last byte counter seen for a camera's main path. */
+export type VideoSample = {
+  bytes: number
+  at: number
+  // Consecutive readings under the floor.
+  low: number
+  // The last bitrate measured, for the `down` row's detail.
+  kbps: number | null
+}
+
+// Pure, like transitions(): the previous samples plus what MediaMTX reports
+// now, out come the next samples and the cameras with no video (slug -> kbps).
+//
+// "No reading" never changes a verdict either way. A first sample, a counter
+// that went backwards (the source reconnected or the path was replaced, and
+// MediaMTX restarted its counter at 0) and a path missing or without a counter
+// all keep what was known - otherwise that tick would clear the flag and write
+// an `up` for a camera nobody has seen video from yet. A path that is not
+// ready drops its sample: that camera is a plain `down` already.
+export function trackVideo(
+  prev: ReadonlyMap<string, VideoSample>,
+  slugs: Iterable<string>,
+  paths: MediaMtxPath[],
+  now: number,
+): { samples: Map<string, VideoSample>; noVideo: Map<string, number> } {
+  const byName = new Map(paths.map((path) => [path.name, path]))
+  const samples = new Map<string, VideoSample>()
+  const noVideo = new Map<string, number>()
+
+  for (const slug of slugs) {
+    const path = byName.get(slug)
+    const last = prev.get(slug)
+    let next: VideoSample | undefined
+
+    if (path !== undefined && !path.ready) {
+      next = undefined
+    } else if (path?.inboundBytes === undefined) {
+      next = last
+    } else if (last === undefined) {
+      next = { bytes: path.inboundBytes, at: now, low: 0, kbps: null }
+    } else if (path.inboundBytes < last.bytes || now <= last.at) {
+      next = { ...last, bytes: path.inboundBytes, at: now }
+    } else {
+      // bits per millisecond is kilobits per second.
+      const kbps = ((path.inboundBytes - last.bytes) * 8) / (now - last.at)
+      next = {
+        bytes: path.inboundBytes,
+        at: now,
+        low: kbps < VIDEO_FLOOR_KBPS ? last.low + 1 : 0,
+        kbps,
+      }
+    }
+
+    if (next === undefined) continue
+    samples.set(slug, next)
+    if (next.low >= NO_VIDEO_POLLS) noVideo.set(slug, Math.round(next.kbps ?? 0))
+  }
+
+  return { samples, noVideo }
+}
+
+let samples = new Map<string, VideoSample>()
+let noVideo = new Map<string, number>()
+
+/**
+ * Cameras whose main path is ready but carries no video, as of the last poll.
+ * GET /cameras reports them offline: audio alone is not a camera that works.
+ */
+export function noVideoSlugs(): ReadonlySet<string> {
+  return new Set(noVideo.keys())
+}
+
 // Pure: last-known state plus what MediaMTX reports, out come the rows to
 // write. No I/O and no clock, which is what lets "transitions only" be tested
 // with no mocking at all - the same bargain joinStatus() makes in
@@ -152,7 +240,11 @@ async function initialise(): Promise<Map<string, Kind>> {
 // the live view; it is a MediaMTX path with no row in `cameras`, and
 // stream_events.cameraSlug references cameras.slug. Iterating what MediaMTX
 // reports would try to write events for it forever.
-export function transitions(known: ReadonlyMap<string, Kind>, paths: MediaMtxPath[]): Transition[] {
+export function transitions(
+  known: ReadonlyMap<string, Kind>,
+  paths: MediaMtxPath[],
+  noVideo: ReadonlyMap<string, number> = new Map(),
+): Transition[] {
   const byName = new Map(paths.map((path) => [path.name, path]))
   const out: Transition[] = []
 
@@ -169,10 +261,12 @@ export function transitions(known: ReadonlyMap<string, Kind>, paths: MediaMtxPat
     // `ready`, never `online`. MediaMTX reports online: true for an idle
     // on-demand path, so `online` would call a camera that has been down for
     // hours live; it is deliberately absent from the Zod schema in client.ts.
-    const kind: Kind = path.ready ? 'up' : 'down'
+    // And `ready` alone is not `up` either: audio with no video is down.
+    const kbps = path.ready ? noVideo.get(slug) : undefined
+    const kind: Kind = path.ready && kbps === undefined ? 'up' : 'down'
     if (kind === last) continue
 
-    out.push({ slug, kind, detail: null })
+    out.push({ slug, kind, detail: kbps === undefined ? null : `no video (${kbps} kbps)` })
   }
 
   return out
@@ -217,6 +311,13 @@ export async function pollOnce(): Promise<void> {
       return
     }
 
+    // Before reconcile and the inserts, so the clock is the moment the counters
+    // were read rather than whenever the database answered.
+    const readAt = Date.now()
+    const tracked = trackVideo(samples, known.keys(), paths, readAt)
+    samples = tracked.samples
+    noVideo = tracked.noVideo
+
     // MediaMTX restarted and forgot the paths this app pushed, or never got
     // them. Put them back; the cameras concerned are skipped by transitions()
     // this tick and judged on the next one.
@@ -244,7 +345,7 @@ export async function pollOnce(): Promise<void> {
     // Sequentially, each in its own try: one camera's failed write must not
     // abort another's, and a fan-out would open concurrent connections against
     // a pool capped at max: 5.
-    for (const { slug, kind, detail } of transitions(known, paths)) {
+    for (const { slug, kind, detail } of transitions(known, paths, noVideo)) {
       try {
         await db.insert(streamEvents).values({ cameraSlug: slug, kind, at, detail })
 
@@ -265,6 +366,13 @@ export async function pollOnce(): Promise<void> {
         console.error(`poller: could not record ${slug} ${kind} -`, error)
       }
     }
+
+    // Detection only - NO automatic reconnect. One was built and removed the
+    // same day (2026-12-03): replacing the main path of a Streaming/Channels
+    // Bardi camera made it answer every new RTSP session with 404 and hang up,
+    // for longer than ten minutes, turning a camera with no video into a camera
+    // with nothing at all. The verdict is recorded and shown; the cure is a
+    // person restarting the camera.
   } finally {
     polling = false
   }

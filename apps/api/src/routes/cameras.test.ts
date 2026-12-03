@@ -80,8 +80,11 @@ const sync = vi.hoisted(() => ({
 }))
 vi.mock('../mediamtx/sync', () => sync)
 
-const { invalidateCameras } = vi.hoisted(() => ({ invalidateCameras: vi.fn() }))
-vi.mock('../mediamtx/poller', () => ({ invalidateCameras }))
+const { invalidateCameras, noVideoSlugs } = vi.hoisted(() => ({
+  invalidateCameras: vi.fn(),
+  noVideoSlugs: vi.fn(),
+}))
+vi.mock('../mediamtx/poller', () => ({ invalidateCameras, noVideoSlugs }))
 
 const store = vi.hoisted(() => ({ listCameraSettings: vi.fn(), loadCamera: vi.fn() }))
 vi.mock('../camera-store', async (importOriginal) => ({
@@ -117,6 +120,7 @@ beforeEach(() => {
   from.mockClear()
   orderBy.mockReset().mockResolvedValue(ROWS)
   listPaths.mockReset().mockResolvedValue([READY, IDLE])
+  noVideoSlugs.mockReset().mockReturnValue(new Set())
   transaction.mockClear()
   tx.insert.mockClear()
   tx.update.mockClear()
@@ -160,6 +164,7 @@ describe('GET /cameras', () => {
     expect(await res.json()).toEqual({
       mediamtx: 'up',
       recording: false,
+      liveSource: 'sub',
       cameras: [
         { slug: 'yard', name: 'Yard', enabled: true, online: true, readyAt: 1787663581029 },
       ],
@@ -217,6 +222,25 @@ describe('joinStatus', () => {
     expect(result.cameras).toHaveLength(1)
     expect(result.cameras[0]?.enabled).toBe(false)
   })
+
+  // Audio keeps the path ready while the firmware has stopped the video
+  // (mediamtx/poller.ts). That is not a camera that works.
+  it('reports a ready camera with no video as offline', () => {
+    expect(joinStatus(ROWS, [READY], new Set(['yard'])).cameras[0]?.online).toBe(false)
+  })
+})
+
+describe('GET /cameras and the no-video verdict', () => {
+  it('reports the camera offline while the poller says it has no video', async () => {
+    getSession.mockResolvedValue(SESSION)
+    noVideoSlugs.mockReturnValue(new Set(['yard']))
+
+    const body = (await (await app.request('/cameras', signedIn)).json()) as {
+      cameras: { slug: string; online: boolean }[]
+    }
+
+    expect(body.cameras[0]).toMatchObject({ slug: 'yard', online: false })
+  })
 })
 
 const REAL = 'rtsp://admin:s3cret@10.0.0.5:554/V_ENC_000'
@@ -245,6 +269,24 @@ describe('recording flag', () => {
     expect(await (await app.request('/cameras', signedIn)).json()).toMatchObject({
       recording: true,
     })
+  })
+
+  it('GET /cameras includes which stream live view watches', async () => {
+    getSession.mockResolvedValue(SESSION)
+    const original = process.env.LIVE_SOURCE
+    try {
+      process.env.LIVE_SOURCE = 'main'
+      expect(await (await app.request('/cameras', signedIn)).json()).toMatchObject({
+        liveSource: 'main',
+      })
+      delete process.env.LIVE_SOURCE
+      expect(await (await app.request('/cameras', signedIn)).json()).toMatchObject({
+        liveSource: 'sub',
+      })
+    } finally {
+      if (original === undefined) delete process.env.LIVE_SOURCE
+      else process.env.LIVE_SOURCE = original
+    }
   })
 })
 
