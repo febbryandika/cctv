@@ -60,16 +60,20 @@ export default function SignInPage() {
         <div aria-hidden className="absolute inset-0" style={{ background: SCRIM }} />
 
         <div className="absolute inset-x-12 bottom-12 text-[oklch(0.95_0.008_250)]">
-          <p className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-[oklch(0.14_0.03_265_/_0.6)] px-2.5 py-[5px] text-xs font-semibold tracking-[0.04em]">
-            <span aria-hidden className="bg-rec animate-status size-1.5 rounded-full" />
-            YARD · RECORDING
+          {/* What the app is, never what it is doing: this page is signed out, so
+              it cannot know which cameras exist or whether anything is being
+              recorded, and a pulsing REC dot here would be a claim it cannot
+              back. */}
+          <p className="inline-flex items-center rounded-full border border-white/15 bg-[oklch(0.14_0.03_265_/_0.6)] px-2.5 py-[5px] text-xs font-semibold tracking-[0.04em]">
+            LIVE · RECORDINGS · HEALTH
           </p>
           <p className="mt-4 max-w-[30ch] text-[26px] leading-[1.25] font-bold tracking-[-0.01em]">
             A recorder that hides its gaps is worse than no recorder.
           </p>
           <p className="mt-2.5 max-w-[52ch] text-sm leading-relaxed text-[oklch(0.85_0.015_250)]">
-            Ronda records one ONVIF camera continuously and measures itself. Whatever coverage it
-            managed, that is the number you see.
+            Ronda watches every camera on this network live, records them when recording is on, and
+            measures what it actually captured. Whatever coverage it managed, that is the number you
+            see.
           </p>
         </div>
       </div>

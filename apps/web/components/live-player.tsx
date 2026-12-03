@@ -1,6 +1,6 @@
 'use client'
 
-import { ExpandIcon, FilmIcon, TriangleAlertIcon, WifiOffIcon } from 'lucide-react'
+import { ExpandIcon, FilmIcon, RotateCwIcon, TriangleAlertIcon, WifiOffIcon } from 'lucide-react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -138,6 +138,21 @@ export function LivePlayer({
   const [size, setSize] = useState<{ w: number; h: number } | null>(null)
   const [undecodable, setUndecodable] = useState(false)
   const [hevcLikely, setHevcLikely] = useState(false)
+  // Bumped by Reconnect. It is the connection effect's second dependency, so a
+  // click tears down THIS tile's WHEP session and opens a fresh one - nothing
+  // else on the page reconnects, and nothing reaches the camera or MediaMTX's
+  // configuration. Restarting a camera's path is what took three Bardi cameras
+  // dark on 2026-12-03; a new browser session is all this button may do.
+  const [attempt, setAttempt] = useState(0)
+
+  function handleReconnect() {
+    setStatus('connecting')
+    setUndecodable(false)
+    setHevcLikely(false)
+    setBufferMs(null)
+    setSize(null)
+    setAttempt((current) => current + 1)
+  }
 
   // The frame's own clock. Same zone and same formatter as the header's — a
   // burnt-in timestamp is what makes a screenshot of this frame evidence rather
@@ -169,6 +184,10 @@ export function LivePlayer({
 
     const timer = setTimeout(() => {
       setUndecodable((videoRef.current?.videoWidth ?? 0) === 0)
+      // Which of the two causes it is. A browser that can receive H.265 and
+      // still decodes nothing is being sent no video at all - some Bardi
+      // firmware keeps sending audio after its video stops.
+      setHevcLikely(!canReceiveHevc())
     }, FIRST_FRAME_GRACE_MS)
 
     return () => clearTimeout(timer)
@@ -236,7 +255,8 @@ export function LivePlayer({
       if (cancelled) return
       if (pc.connectionState === 'connected') setStatus('live')
       // Reported, not papered over: no reconnect-with-backoff, so a drop stays
-      // visible and reloading is the operator's call.
+      // visible and reconnecting is the operator's call - the tile's own
+      // Reconnect button, not a page reload.
       if (pc.connectionState === 'failed') setStatus('error')
     })
 
@@ -330,7 +350,9 @@ export function LivePlayer({
       window.removeEventListener('pagehide', teardown)
       teardown()
     }
-  }, [slug])
+    // `attempt` is read nowhere inside: it is here so Reconnect re-runs this
+    // effect. `focused` must never join it (see the prop's comment).
+  }, [slug, attempt])
 
   const live = status === 'live'
 
@@ -376,13 +398,22 @@ export function LivePlayer({
         <Overlay>
           <TriangleAlertIcon className="text-destructive size-7" aria-hidden />
           <p className="max-w-[52ch] text-sm leading-relaxed text-white/80">
-            The stream is connected but this browser decoded no video.
+            The stream is connected but no video has been decoded.
           </p>
-          <p className="max-w-[54ch] text-xs leading-relaxed text-white/50">
-            The camera is almost certainly sending H.265, which needs a hardware decoder this
-            browser does not have. Set <span className="font-mono">LIVE_SOURCE=sub</span> to watch
-            the H.264 sub-stream instead, which plays anywhere.
-          </p>
+          {hevcLikely ? (
+            <p className="max-w-[54ch] text-xs leading-relaxed text-white/50">
+              The camera is almost certainly sending H.265, which needs a hardware decoder this
+              browser does not have. Set <span className="font-mono">LIVE_SOURCE=sub</span> to watch
+              the H.264 sub-stream instead, which plays anywhere.
+            </p>
+          ) : (
+            <p className="max-w-[54ch] text-xs leading-relaxed text-white/50">
+              This browser can decode H.265, so the camera itself is sending no video — some
+              firmware keeps sending audio after its video stops. Reconnect; if the picture stays
+              dark, the camera needs a restart.
+            </p>
+          )}
+          <ReconnectButton onClick={handleReconnect} />
         </Overlay>
       ) : null}
 
@@ -409,12 +440,15 @@ export function LivePlayer({
             The recorded path is failing too, so the timeline will show this stretch as a gap with
             cause <span className="font-mono">camera_down</span> — not as quiet footage.
           </p>
-          <Link
-            href={`/recordings?camera=${slug}`}
-            className="pointer-events-auto mt-0.5 inline-flex h-8 items-center rounded-md border border-white/20 px-3 text-[13px] font-medium text-white hover:bg-white/10"
-          >
-            Open recordings
-          </Link>
+          <div className="mt-0.5 flex items-center gap-2">
+            <ReconnectButton onClick={handleReconnect} />
+            <Link
+              href={`/recordings?camera=${slug}`}
+              className="pointer-events-auto inline-flex h-8 items-center rounded-md border border-white/20 px-3 text-[13px] font-medium text-white hover:bg-white/10"
+            >
+              Open recordings
+            </Link>
+          </div>
         </Overlay>
       ) : null}
 
@@ -422,7 +456,7 @@ export function LivePlayer({
         <Overlay>
           <TriangleAlertIcon className="text-destructive size-7" aria-hidden />
           <p className="max-w-[48ch] text-sm leading-relaxed text-white/80">
-            Live view failed. The WHEP handshake did not complete — reload to try again.
+            Live view failed. The WHEP handshake did not complete.
           </p>
           {hevcLikely ? (
             <p className="max-w-[54ch] text-xs leading-relaxed text-white/50">
@@ -432,6 +466,7 @@ export function LivePlayer({
               sub-stream, which plays anywhere.
             </p>
           ) : null}
+          <ReconnectButton onClick={handleReconnect} />
         </Overlay>
       ) : null}
 
@@ -467,6 +502,22 @@ export function LivePlayer({
             </div>
           </>
         ) : null}
+        {/* On every tile and in every state, for the picture that froze while
+            the badge still says LIVE. After the overlays in the DOM, so it
+            stays clickable on top of them. */}
+        <button
+          type="button"
+          onClick={handleReconnect}
+          disabled={status === 'connecting'}
+          aria-label={`Reconnect ${name}`}
+          title="Reconnect"
+          className={cn(
+            'inline-flex size-7 shrink-0 items-center justify-center rounded-md text-white/70 hover:bg-white/15 hover:text-white disabled:opacity-40',
+            !focused && 'ml-auto',
+          )}
+        >
+          <RotateCwIcon className="size-3.5" aria-hidden />
+        </button>
       </div>
 
       {focused ? (
@@ -505,6 +556,20 @@ export function LivePlayer({
         </div>
       ) : null}
     </div>
+  )
+}
+
+// Inside an Overlay, which is pointer-events-none, so it opts back in.
+function ReconnectButton({ onClick }: { onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="pointer-events-auto inline-flex h-8 items-center gap-[7px] rounded-md border border-white/20 px-3 text-[13px] font-medium text-white hover:bg-white/10"
+    >
+      <RotateCwIcon className="size-3.5" aria-hidden />
+      Reconnect
+    </button>
   )
 }
 
