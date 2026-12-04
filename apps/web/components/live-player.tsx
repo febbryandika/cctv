@@ -40,6 +40,20 @@ function canReceiveHevc(): boolean {
 // a second or two out, and crying wolf here would be worse than the silence.
 const FIRST_FRAME_GRACE_MS = 6_000
 
+// A tile that HAS decoded frames and then decodes none for this long is frozen,
+// not buffering. Measured on 2026-12-03: the reference cameras' H.265 main
+// streams lose RTP packets on the way in, and Chrome's H.265 WebRTC decoder
+// does not recover from a single damaged frame - the picture stays frozen under
+// a LIVE badge until a new session is opened, however many keyframes follow.
+// The cameras send a keyframe every ~3s, so 4s without a frame is past one.
+const FREEZE_MS = 4_000
+const FREEZE_CHECK_MS = 1_000
+
+// A frozen tile reconnects itself, but not in a loop. A second freeze within
+// this long of the last automatic reconnect stops and asks the operator, so a
+// stream that cannot hold is shown as that rather than as endless flicker.
+const AUTO_RECONNECT_MIN_INTERVAL_MS = 20_000
+
 function waitForIceGathering(pc: RTCPeerConnection, timeoutMs: number) {
   if (pc.iceGatheringState === 'complete') return Promise.resolve()
 
@@ -144,15 +158,67 @@ export function LivePlayer({
   // configuration. Restarting a camera's path is what took three Bardi cameras
   // dark on 2026-12-03; a new browser session is all this button may do.
   const [attempt, setAttempt] = useState(0)
+  // The picture froze again too soon after an automatic reconnect, so this tile
+  // stopped retrying on its own and asks the operator instead.
+  const [frozen, setFrozen] = useState(false)
+  const lastAutoReconnectRef = useRef(-Infinity)
 
-  function handleReconnect() {
+  // Stable (setters only), so the freeze effect below can call it without
+  // re-subscribing on every render.
+  const reconnect = useCallback(() => {
     setStatus('connecting')
     setUndecodable(false)
     setHevcLikely(false)
+    setFrozen(false)
     setBufferMs(null)
     setSize(null)
     setAttempt((current) => current + 1)
-  }
+  }, [])
+
+  // Frozen: decoded frames, then stopped decoding while the connection still
+  // reads live. Watched through the element's own frame counter, the only
+  // honest signal - the connection state, the bitrate and the LIVE badge all
+  // stay healthy while the picture is stuck. The fix is the same one the ↻
+  // button applies, a new WHEP session for this tile only; never anything that
+  // reaches the camera or MediaMTX.
+  useEffect(() => {
+    if (status !== 'live') return
+
+    const video = videoRef.current
+    if (!video) return
+
+    // Per session: the counter is the element's, so it carries over from the
+    // last session, and a session that never decoded anything belongs to the
+    // undecodable check above, not to this one.
+    const baseline = video.getVideoPlaybackQuality().totalVideoFrames
+    let lastFrames = baseline
+    let lastChange = performance.now()
+
+    const timer = setInterval(() => {
+      const frames = video.getVideoPlaybackQuality().totalVideoFrames
+      const now = performance.now()
+
+      // A hidden tab stops painting frames on purpose. That is not a freeze,
+      // and reconnecting every tile of a background tab would be a storm.
+      if (document.visibilityState !== 'visible' || frames !== lastFrames) {
+        lastFrames = frames
+        lastChange = now
+        return
+      }
+      if (frames === baseline || now - lastChange < FREEZE_MS) return
+
+      clearInterval(timer)
+      if (now - lastAutoReconnectRef.current < AUTO_RECONNECT_MIN_INTERVAL_MS) {
+        setFrozen(true)
+        return
+      }
+      lastAutoReconnectRef.current = now
+      console.info(`live: ${slug} picture froze for ${FREEZE_MS / 1000}s - reconnecting`)
+      reconnect()
+    }, FREEZE_CHECK_MS)
+
+    return () => clearInterval(timer)
+  }, [status, attempt, slug, reconnect])
 
   // The frame's own clock. Same zone and same formatter as the header's — a
   // burnt-in timestamp is what makes a screenshot of this frame evidence rather
@@ -254,9 +320,12 @@ export function LivePlayer({
     pc.addEventListener('connectionstatechange', () => {
       if (cancelled) return
       if (pc.connectionState === 'connected') setStatus('live')
-      // Reported, not papered over: no reconnect-with-backoff, so a drop stays
-      // visible and reconnecting is the operator's call - the tile's own
-      // Reconnect button, not a page reload.
+      // Reported, not papered over: a FAILED connection is never retried on its
+      // own, so a drop stays visible and reconnecting is the operator's call -
+      // the tile's own Reconnect button, not a page reload. A picture that
+      // froze on a connection still reading live is the one case that
+      // reconnects itself (the freeze effect above), because there the LIVE
+      // badge is the thing that would be lying.
       if (pc.connectionState === 'failed') setStatus('error')
     })
 
@@ -413,7 +482,22 @@ export function LivePlayer({
               dark, the camera needs a restart.
             </p>
           )}
-          <ReconnectButton onClick={handleReconnect} />
+          <ReconnectButton onClick={reconnect} />
+        </Overlay>
+      ) : null}
+
+      {live && frozen ? (
+        <Overlay>
+          <TriangleAlertIcon className="text-destructive size-7" aria-hidden />
+          <p className="max-w-[48ch] text-sm leading-relaxed text-white/80">
+            The picture keeps freezing.
+          </p>
+          <p className="max-w-[54ch] text-xs leading-relaxed text-white/50">
+            It froze again within {AUTO_RECONNECT_MIN_INTERVAL_MS / 1000} seconds of reconnecting on
+            its own, so it stopped retrying. The stream is losing packets on the way from the camera
+            — most often a weak Wi-Fi signal at the camera.
+          </p>
+          <ReconnectButton onClick={reconnect} />
         </Overlay>
       ) : null}
 
@@ -423,7 +507,9 @@ export function LivePlayer({
             aria-hidden
             className="size-[22px] animate-spin rounded-full border-2 border-white/20 border-t-white"
           />
-          <p className="text-[13px] text-white/70">Connecting…</p>
+          <p className="text-[13px] text-white/70">
+            {attempt > 0 ? 'Reconnecting…' : 'Connecting…'}
+          </p>
         </Overlay>
       ) : null}
 
@@ -441,7 +527,7 @@ export function LivePlayer({
             cause <span className="font-mono">camera_down</span> — not as quiet footage.
           </p>
           <div className="mt-0.5 flex items-center gap-2">
-            <ReconnectButton onClick={handleReconnect} />
+            <ReconnectButton onClick={reconnect} />
             <Link
               href={`/recordings?camera=${slug}`}
               className="pointer-events-auto inline-flex h-8 items-center rounded-md border border-white/20 px-3 text-[13px] font-medium text-white hover:bg-white/10"
@@ -466,7 +552,7 @@ export function LivePlayer({
               sub-stream, which plays anywhere.
             </p>
           ) : null}
-          <ReconnectButton onClick={handleReconnect} />
+          <ReconnectButton onClick={reconnect} />
         </Overlay>
       ) : null}
 
@@ -507,7 +593,7 @@ export function LivePlayer({
             stays clickable on top of them. */}
         <button
           type="button"
-          onClick={handleReconnect}
+          onClick={reconnect}
           disabled={status === 'connecting'}
           aria-label={`Reconnect ${name}`}
           title="Reconnect"
